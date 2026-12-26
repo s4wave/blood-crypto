@@ -1,0 +1,69 @@
+namespace blood_crypto
+
+/// MAX_DATAGRAM_LENGTH is the largest UDP payload capacity for QUIC drain buffers.
+priv const MAX_DATAGRAM_LENGTH: u64 = 65536
+
+/// QuicEndpoint is a memory-buffered QUIC listener and dialer.
+pub linear struct QuicEndpoint {
+    /// handle is the native QUIC endpoint pointer.
+    priv handle: std.ffi.MutPtr<u8>
+}
+
+/// new creates a QuicEndpoint with the given MTU and optional address validation.
+pub fn QuicEndpoint.new(identity: QuicIdentity, mtu: u32, validate: bool) -> QuicEndpoint needs { Native } fails { CryptoError } {
+    if !has_quic() { fail .Unavailable }
+    let flag: u32 = if validate { 1 } else { 0 }
+    let .Some(handle) = Native.quic_new(identity.handle, mtu, flag) else { fail .Failed }
+    QuicEndpoint { handle }
+}
+
+/// feed delivers a received UDP datagram into the QUIC endpoint.
+pub fn QuicEndpoint.feed(mut endpoint: QuicEndpoint, address: [u8], port: u32, data: [u8]) needs { Native } fails { CryptoError } {
+    check(Native.quic_feed(endpoint.handle, address, port, data))?
+}
+
+/// drain pops the next outgoing UDP datagram, or None when none is queued.
+pub fn QuicEndpoint.drain(mut endpoint: QuicEndpoint) -> Option<QuicDatagram> needs { Native } fails { CryptoError } {
+    // Prepare scratch buffers for peer address and payload.
+    let address: Vec<u8> = Vec.filled(16, 0u8)
+    let address_len = std.ffi.CSize.from_u64(0)
+    let port: u32 = 0
+    let out: Vec<u8> = Vec.filled(MAX_DATAGRAM_LENGTH, 0u8)
+    let out_len = std.ffi.CSize.from_u64(0)
+
+    // Drain one datagram if available.
+    let status = Native.quic_drain(endpoint.handle, mut address[..], mut address_len, mut port, mut out[..], mut out_len)
+    if status == WANT_INPUT { return .None }
+    check(status)?
+    .Some(QuicDatagram {
+        address: address[..address_len.to_u64()].to_vec(),
+        port,
+        data: out[..out_len.to_u64()].to_vec(),
+    })
+}
+
+/// tick drives queued datagrams and expired timers on the endpoint.
+pub fn QuicEndpoint.tick(mut endpoint: QuicEndpoint) needs { Native } fails { CryptoError } {
+    check(Native.quic_tick(endpoint.handle))?
+}
+
+/// timeout returns microseconds until tick should next run, or u64.MAX when idle.
+pub fn QuicEndpoint.timeout(endpoint: QuicEndpoint) -> u64 needs { Native } { Native.quic_timeout(endpoint.handle) }
+
+/// dial starts a new outgoing QUIC connection to address and port.
+pub fn QuicEndpoint.dial(mut endpoint: QuicEndpoint, address: [u8], port: u32, idle_ms: u64) -> QuicConnection needs { Native } fails { CryptoError } {
+    let .Some(handle) = Native.quic_dial(endpoint.handle, address, port, idle_ms) else { fail .Failed }
+    QuicConnection { handle }
+}
+
+/// accept returns the next incoming QUIC connection, or None.
+pub fn QuicEndpoint.accept(mut endpoint: QuicEndpoint) -> Option<QuicConnection> needs { Native } {
+    let .Some(handle) = Native.quic_accept(endpoint.handle) else { return .None }
+    .Some(QuicConnection { handle })
+}
+
+/// free releases the QuicEndpoint.
+pub fn QuicEndpoint.free(move endpoint: QuicEndpoint) needs { Native } {
+    let QuicEndpoint { handle } = move endpoint
+    Native.quic_free(handle)
+}

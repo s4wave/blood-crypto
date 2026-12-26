@@ -1,0 +1,30 @@
+namespace blood_crypto
+
+/// SCALAR_LENGTH is the byte length of a Ristretto255 scalar.
+pub const SCALAR_LENGTH: u64 = 32
+
+/// scalar_random generates a uniform nonzero reduced Ristretto255 scalar.
+pub fn scalar_random() -> Vec<u8> needs { Native } fails { CryptoError } {
+    let out: Vec<u8> = Vec.filled(SCALAR_LENGTH, 0u8)
+    check(Native.scalar_random(mut out[..]))?
+    out
+}
+
+/// scalar_check checks that scalar is a reduced 32-byte Ristretto255 scalar.
+pub fn scalar_check(scalar: [u8]) needs { Native } fails { CryptoError } {
+    check(Native.scalar_check(scalar))?
+}
+
+/// shamir_split splits secret into count shares of 32 bytes each with polynomial degree threshold.
+pub fn shamir_split(secret: [u8], threshold: u32, count: u64) -> Vec<u8> needs { Native } fails { CryptoError } {
+    let out: Vec<u8> = Vec.filled(count * SCALAR_LENGTH, 0u8)
+    check(Native.shamir_split(secret, threshold, mut out[..]))?
+    out
+}
+
+/// shamir_recover interpolates the secret at zero from packed 32-byte share IDs and values.
+pub fn shamir_recover(ids: [u8], values: [u8]) -> Vec<u8> needs { Native } fails { CryptoError } {
+    let out: Vec<u8> = Vec.filled(SCALAR_LENGTH, 0u8)
+    check(Native.shamir_recover(ids, values, mut out[..]))?
+    out
+}

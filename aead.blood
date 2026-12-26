@@ -1,0 +1,76 @@
+namespace blood_crypto
+
+/// AEAD_NONCE_LENGTH is the 12-byte nonce length for ChaCha20-Poly1305 and AES-256-GCM.
+pub const AEAD_NONCE_LENGTH: u64 = 12
+
+/// XAEAD_NONCE_LENGTH is the 24-byte nonce length for XChaCha20-Poly1305.
+pub const XAEAD_NONCE_LENGTH: u64 = 24
+
+/// AEAD_TAG_LENGTH is the 16-byte authentication tag length.
+pub const AEAD_TAG_LENGTH: u64 = 16
+
+/// AES_BLOCK_LENGTH is the 16-byte AES block length.
+pub const AES_BLOCK_LENGTH: u64 = 16
+
+/// HCHACHA20_NONCE_LENGTH is the 16-byte nonce length for HChaCha20.
+pub const HCHACHA20_NONCE_LENGTH: u64 = 16
+
+/// Aead selects an authenticated encryption algorithm.
+@derive(Copy, Eq, Show)
+pub enum Aead {
+    /// ChaCha20Poly1305 is IETF ChaCha20-Poly1305 with a 12-byte nonce.
+    ChaCha20Poly1305
+    /// Aes256Gcm is AES-256-GCM with a 12-byte nonce.
+    Aes256Gcm
+    /// XChaCha20Poly1305 is XChaCha20-Poly1305 with a 24-byte nonce.
+    XChaCha20Poly1305
+}
+
+/// kind returns the numeric AEAD identifier expected by Native.
+priv fn Aead.kind(cipher: Aead) -> u32 {
+    match cipher {
+        .ChaCha20Poly1305 => 1
+        .Aes256Gcm => 2
+        .XChaCha20Poly1305 => 3
+    }
+}
+
+/// nonce_length returns the required nonce length in bytes for cipher.
+pub fn Aead.nonce_length(cipher: Aead) -> u64 {
+    match cipher {
+        .XChaCha20Poly1305 => XAEAD_NONCE_LENGTH
+        .ChaCha20Poly1305 | .Aes256Gcm => AEAD_NONCE_LENGTH
+    }
+}
+
+/// seal encrypts plain under key and nonce with associated data and appends the 16-byte tag.
+pub fn Aead.seal(cipher: Aead, key: [u8], nonce: [u8], associated: [u8], plain: [u8]) -> Vec<u8> needs { Native } fails { CryptoError } {
+    let out: Vec<u8> = Vec.filled(plain.len() + AEAD_TAG_LENGTH, 0u8)
+    check(Native.aead_seal(cipher.kind(), key, nonce, associated, plain, mut out[..]))?
+    out
+}
+
+/// open verifies the 16-byte tag and decrypts sealed under key and nonce with associated data.
+pub fn Aead.open(cipher: Aead, key: [u8], nonce: [u8], associated: [u8], sealed: [u8]) -> Vec<u8> needs { Native } fails { CryptoError } {
+    if sealed.len() < AEAD_TAG_LENGTH { fail .InvalidInput }
+    let out: Vec<u8> = Vec.filled(sealed.len() - AEAD_TAG_LENGTH, 0u8)
+    check(Native.aead_open(cipher.kind(), key, nonce, associated, sealed, mut out[..]))?
+    out
+}
+
+/// hchacha20 derives a 32-byte subkey from a 32-byte key and 16-byte nonce.
+pub fn hchacha20(key: [u8], nonce: [u8]) -> Vec<u8> needs { Native } fails { CryptoError } {
+    let out: Vec<u8> = Vec.filled(KEY_LENGTH, 0u8)
+    check(Native.hchacha20(key, nonce, mut out[..]))?
+    out
+}
+
+/// aes256_block_encrypt encrypts one 16-byte block in place under a 32-byte key.
+pub fn aes256_block_encrypt(key: [u8], mut block: [u8]) needs { Native } fails { CryptoError } {
+    check(Native.aes256_block(1, key, mut block))?
+}
+
+/// aes256_block_decrypt decrypts one 16-byte block in place under a 32-byte key.
+pub fn aes256_block_decrypt(key: [u8], mut block: [u8]) needs { Native } fails { CryptoError } {
+    check(Native.aes256_block(0, key, mut block))?
+}

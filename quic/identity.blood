@@ -1,0 +1,59 @@
+namespace blood_crypto
+
+/// QuicStep describes the outcome of a non-blocking QUIC operation.
+@derive(Copy, Eq, Show)
+pub enum QuicStep {
+    /// Ready means the operation succeeded.
+    Ready
+    /// WantInput means more datagrams or timer ticks are required.
+    WantInput
+    /// Closed means the peer closed the stream or connection.
+    Closed
+}
+
+/// QuicDatagram is an outgoing UDP datagram produced by a QUIC endpoint.
+pub struct QuicDatagram {
+    /// address is the 4-byte IPv4 or 16-byte IPv6 peer address.
+    pub address: Vec<u8>
+    /// port is the peer UDP port.
+    pub port: u32
+    /// data is the encrypted QUIC datagram payload.
+    pub data: Vec<u8>
+}
+
+/// QuicPeerCert holds the peer certificate's SPKI public key and libp2p extension bytes.
+pub struct QuicPeerCert {
+    /// public_key_der is the DER-encoded SubjectPublicKeyInfo.
+    pub public_key_der: Vec<u8>
+    /// extension_der is the DER-encoded peer key extension payload.
+    pub extension_der: Vec<u8>
+}
+
+/// QuicIdentity holds the mutual TLS 1.3 credentials for a QUIC endpoint.
+pub linear struct QuicIdentity {
+    /// handle is the native QUIC SSL_CTX pointer.
+    priv handle: std.ffi.MutPtr<u8>
+}
+
+/// quic_step maps a shim return code to QuicStep or CryptoError.
+priv fn quic_step(status: i32) -> QuicStep fails { CryptoError } {
+    // Handle non-error progress statuses first, then convert failures.
+    if status == 0 { return .Ready }
+    if status == WANT_INPUT { return .WantInput }
+    if status == CLOSED { return .Closed }
+    check(status)?
+    .Ready
+}
+
+/// new creates a QuicIdentity from a 32-byte Ed25519 seed and certificate extension bytes.
+pub fn QuicIdentity.new(seed: [u8], extension: [u8]) -> QuicIdentity needs { Native } fails { CryptoError } {
+    if !has_quic() { fail .Unavailable }
+    let .Some(handle) = Native.quic_identity_new(seed, extension) else { fail .Failed }
+    QuicIdentity { handle }
+}
+
+/// free releases the QuicIdentity.
+pub fn QuicIdentity.free(move identity: QuicIdentity) needs { Native } {
+    let QuicIdentity { handle } = move identity
+    Native.quic_identity_free(handle)
+}

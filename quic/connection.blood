@@ -1,0 +1,58 @@
+namespace blood_crypto
+
+/// MAX_CERT_PART is the buffer size for peer certificate SPKI and extension bytes.
+priv const MAX_CERT_PART: u64 = 2048
+
+/// QuicConnection is a single QUIC connection belonging to an endpoint.
+pub linear struct QuicConnection {
+    /// handle is the native QUIC connection pointer.
+    priv handle: std.ffi.MutPtr<u8>
+}
+
+/// handshake advances the connection's TLS 1.3 handshake.
+pub fn QuicConnection.handshake(mut conn: QuicConnection) -> QuicStep needs { Native } fails { CryptoError } {
+    quic_step(Native.quic_handshake(conn.handle))?
+}
+
+/// is_closed reports whether the QUIC connection has closed.
+pub fn QuicConnection.is_closed(conn: QuicConnection) -> bool needs { Native } { Native.quic_closed(conn.handle) != 0 }
+
+/// peer_certificate extracts the peer's certificate public key and extension bytes.
+pub fn QuicConnection.peer_certificate(conn: QuicConnection) -> QuicPeerCert needs { Native } fails { CryptoError } {
+    // Allocate scratch buffers for SPKI and extension payloads.
+    let key: Vec<u8> = Vec.filled(MAX_CERT_PART, 0u8)
+    let key_len = std.ffi.CSize.from_u64(0)
+    let ext: Vec<u8> = Vec.filled(MAX_CERT_PART, 0u8)
+    let ext_len = std.ffi.CSize.from_u64(0)
+
+    // Read certificate parts from the native connection.
+    check(Native.quic_certificate(conn.handle, mut key[..], mut key_len, mut ext[..], mut ext_len))?
+    QuicPeerCert {
+        public_key_der: key[..key_len.to_u64()].to_vec(),
+        extension_der: ext[..ext_len.to_u64()].to_vec(),
+    }
+}
+
+/// close initiates closing the QUIC connection with an application error code.
+pub fn QuicConnection.close(mut conn: QuicConnection, code: u64, force: bool) -> QuicStep needs { Native } fails { CryptoError } {
+    let flag: u32 = if force { 1 } else { 0 }
+    quic_step(Native.quic_close(conn.handle, code, flag))?
+}
+
+/// open_stream opens a new bidirectional stream if peer flow control allows.
+pub fn QuicConnection.open_stream(mut conn: QuicConnection) -> Option<QuicStream> needs { Native } {
+    let .Some(handle) = Native.quic_open_stream(conn.handle) else { return .None }
+    .Some(QuicStream { handle })
+}
+
+/// accept_stream returns the next peer-initiated bidirectional stream, or None.
+pub fn QuicConnection.accept_stream(mut conn: QuicConnection) -> Option<QuicStream> needs { Native } {
+    let .Some(handle) = Native.quic_accept_stream(conn.handle) else { return .None }
+    .Some(QuicStream { handle })
+}
+
+/// free releases the QuicConnection handle.
+pub fn QuicConnection.free(move conn: QuicConnection) needs { Native } {
+    let QuicConnection { handle } = move conn
+    Native.quic_release(handle)
+}

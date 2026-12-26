@@ -1,0 +1,47 @@
+namespace blood_crypto
+
+/// KEY_LENGTH is the byte length of Ed25519 and X25519 keys.
+pub const KEY_LENGTH: u64 = 32
+
+/// SIGNATURE_LENGTH is the byte length of an Ed25519 signature.
+pub const SIGNATURE_LENGTH: u64 = 64
+
+/// ed25519_public derives the 32-byte Ed25519 public key from a 32-byte seed.
+pub fn ed25519_public(seed: [u8]) -> Vec<u8> needs { Native } fails { CryptoError } {
+    let out: Vec<u8> = Vec.filled(KEY_LENGTH, 0u8)
+    check(Native.ed25519_public(seed, mut out[..]))?
+    out
+}
+
+/// ed25519_sign signs message using a 32-byte Ed25519 seed and returns the 64-byte signature.
+pub fn ed25519_sign(seed: [u8], message: [u8]) -> Vec<u8> needs { Native } fails { CryptoError } {
+    let out: Vec<u8> = Vec.filled(SIGNATURE_LENGTH, 0u8)
+    check(Native.ed25519_sign(seed, message, mut out[..]))?
+    out
+}
+
+/// ed25519_verify verifies signature against public_key and message, failing with Refused on mismatch.
+pub fn ed25519_verify(public_key: [u8], message: [u8], signature: [u8]) needs { Native } fails { CryptoError } {
+    check(Native.ed25519_verify(public_key, message, signature))?
+}
+
+/// ed25519_to_x25519 maps a 32-byte Ed25519 public key to its 32-byte X25519 public key.
+pub fn ed25519_to_x25519(public_key: [u8]) -> Vec<u8> needs { Native } fails { CryptoError } {
+    let out: Vec<u8> = Vec.filled(KEY_LENGTH, 0u8)
+    check(Native.ed25519_to_x25519(public_key, mut out[..]))?
+    out
+}
+
+/// x25519_public derives the 32-byte X25519 public key from a 32-byte private key.
+pub fn x25519_public(secret: [u8]) -> Vec<u8> needs { Native } fails { CryptoError } {
+    let out: Vec<u8> = Vec.filled(KEY_LENGTH, 0u8)
+    check(Native.x25519_public(secret, mut out[..]))?
+    out
+}
+
+/// x25519_shared computes the 32-byte X25519 shared secret and refuses low-order peer keys.
+pub fn x25519_shared(secret: [u8], peer_public: [u8]) -> Vec<u8> needs { Native } fails { CryptoError } {
+    let out: Vec<u8> = Vec.filled(KEY_LENGTH, 0u8)
+    check(Native.x25519_shared(secret, peer_public, mut out[..]))?
+    out
+}

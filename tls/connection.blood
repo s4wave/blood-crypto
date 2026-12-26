@@ -1,0 +1,69 @@
+namespace blood_crypto
+
+/// TlsConnection is a memory-buffered TLS 1.3 client or server connection.
+pub linear struct TlsConnection {
+    /// handle is the native TLS connection pointer.
+    priv handle: std.ffi.MutPtr<u8>
+}
+
+/// tls_step maps a shim return code to TlsStep or CryptoError.
+priv fn tls_step(status: i32) -> TlsStep fails { CryptoError } {
+    // Handle non-error progress statuses first, then convert failures.
+    if status == 0 { return .Ready }
+    if status == WANT_INPUT { return .WantInput }
+    if status == CLOSED { return .Closed }
+    check(status)?
+    .Ready
+}
+
+/// handshake advances the TLS 1.3 handshake.
+pub fn TlsConnection.handshake(mut conn: TlsConnection) -> TlsStep needs { Native } fails { CryptoError } {
+    tls_step(Native.tls_handshake(conn.handle))?
+}
+
+/// version returns the negotiated TLS protocol version code (0x0304 for TLS 1.3).
+pub fn TlsConnection.version(conn: TlsConnection) -> i32 needs { Native } { Native.tls_version(conn.handle) }
+
+/// feed queues encrypted wire bytes received from the peer.
+pub fn TlsConnection.feed(mut conn: TlsConnection, data: [u8]) needs { Native } fails { CryptoError } {
+    check(Native.tls_feed(conn.handle, data))?
+}
+
+/// drain removes and returns all encrypted wire bytes queued for the peer.
+pub fn TlsConnection.drain(mut conn: TlsConnection) -> Vec<u8> needs { Native } fails { CryptoError } {
+    // Query pending bytes and copy them out in a single call.
+    let pending = Native.tls_pending(conn.handle)
+    if pending == 0 { return [] }
+    let out: Vec<u8> = Vec.filled(pending, 0u8)
+    check(Native.tls_drain(conn.handle, mut out[..]))?
+    out
+}
+
+/// write encrypts plaintext application bytes into the outgoing wire queue.
+pub fn TlsConnection.write(mut conn: TlsConnection, data: [u8]) -> TlsStep needs { Native } fails { CryptoError } {
+    tls_step(Native.tls_write(conn.handle, data))?
+}
+
+/// read decrypts up to max_bytes of application plaintext.
+pub fn TlsConnection.read(mut conn: TlsConnection, max_bytes: u64) -> (TlsStep, Vec<u8>) needs { Native } fails { CryptoError } {
+    // Allocate the destination buffer and read into it.
+    let out: Vec<u8> = Vec.filled(max_bytes, 0u8)
+    let read = std.ffi.CSize.from_u64(0)
+    let step = tls_step(Native.tls_read(conn.handle, mut out[..], mut read))?
+    let count = read.to_u64()
+
+    // Shrink the vector to the exact number of decrypted bytes.
+    if count == 0 { return (step, []) }
+    (step, out[..count].to_vec())
+}
+
+/// shutdown queues a TLS close_notify alert.
+pub fn TlsConnection.shutdown(mut conn: TlsConnection) needs { Native } fails { CryptoError } {
+    check(Native.tls_shutdown(conn.handle))?
+}
+
+/// free releases the TLS connection.
+pub fn TlsConnection.free(move conn: TlsConnection) needs { Native } {
+    let TlsConnection { handle } = move conn
+    Native.tls_connection_free(handle)
+}

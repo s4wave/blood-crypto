@@ -1,0 +1,372 @@
+namespace blood_crypto
+
+/// WANT_INPUT is the shim status when TLS or QUIC needs more bytes from the peer.
+priv const WANT_INPUT: i32 = 1
+
+/// CLOSED is the shim status when the peer has finished sending.
+priv const CLOSED: i32 = 2
+
+/// CryptoError reports why a cryptographic operation failed.
+@derive(Copy, Eq, Show)
+pub enum CryptoError {
+    /// Unavailable means no installed backend supports the requested operation.
+    Unavailable
+    /// InvalidInput means a key, nonce, parameter, or buffer has an invalid length or value.
+    InvalidInput
+    /// Failed means the underlying backend could not complete the operation.
+    Failed
+    /// Refused means a signature, authentication tag, peer key, scalar, or certificate was rejected.
+    Refused
+}
+
+/// Backend names the native cryptographic library selected for a capability.
+@derive(Copy, Eq, Show)
+pub enum Backend {
+    /// None means no backend is available for the capability.
+    None
+    /// Libsodium is priority 1.
+    Libsodium
+    /// Rustls is priority 2 (TLS 1.3 via rustls-ffi).
+    Rustls
+    /// BoringSsl is priority 3.
+    BoringSsl
+    /// OpenSsl is priority 4 (OpenSSL 3 / 4, and 3.5+ for QUIC).
+    OpenSsl
+}
+
+/// Capability identifies an algorithm family when querying backend selection.
+@derive(Copy, Eq, Show)
+pub enum Capability {
+    /// Random is cryptographically secure random byte generation.
+    Random
+    /// Sha256 is one-shot and streaming SHA-256.
+    Sha256
+    /// Sha512 is SHA-512.
+    Sha512
+    /// Sha1 is SHA-1.
+    Sha1
+    /// HmacSha256 is HMAC-SHA256.
+    HmacSha256
+    /// HkdfSha256 is RFC 5869 HKDF-SHA256.
+    HkdfSha256
+    /// Scrypt is RFC 7914 scrypt password key derivation.
+    Scrypt
+    /// Ed25519 is Ed25519 key derivation, signing, verification, and X25519 conversion.
+    Ed25519
+    /// X25519 is Curve25519 Diffie-Hellman.
+    X25519
+    /// ChaCha20Poly1305 is IETF ChaCha20-Poly1305 AEAD.
+    ChaCha20Poly1305
+    /// Aes256Gcm is AES-256-GCM AEAD.
+    Aes256Gcm
+    /// XChaCha20Poly1305 is XChaCha20-Poly1305 AEAD and HChaCha20.
+    XChaCha20Poly1305
+    /// Aes256Block is single-block AES-256 encryption and decryption.
+    Aes256Block
+    /// Shamir is Ristretto255 scalar arithmetic and Shamir secret sharing.
+    Shamir
+    /// Tls is memory-buffered TLS 1.3.
+    Tls
+    /// Quic is memory-buffered QUIC over mutual TLS 1.3.
+    Quic
+}
+
+/// Native lists the C FFI symbols exported by blood_crypto.
+/// A program provides Native once at its entrypoint.
+pub shareable extern service Native {
+    /// available_backends returns a bitmask of installed native backends.
+    priv fn available_backends() -> u32 = "bc_available_backends"
+
+    /// backend_for returns the backend ID handling cap.
+    priv fn backend_for(cap: u32) -> u32 = "bc_backend_for"
+
+    /// random fills out with cryptographically secure random bytes.
+    priv fn random(mut out: [u8]) -> i32 = "bc_random"
+
+    /// cleanse overwrites data with zeros without compiler elision.
+    priv fn cleanse(mut data: [u8]) -> i32 = "bc_cleanse"
+
+    /// constant_time_eq returns 1 when left and right match in constant time.
+    priv fn constant_time_eq(left: [u8], right: [u8]) -> i32 = "bc_constant_time_eq"
+
+    /// digest hashes data with the selected algorithm kind.
+    priv fn digest(kind: u32, data: [u8], mut out: [u8]) -> i32 = "bc_digest"
+
+    /// sha256_new allocates a streaming SHA-256 context.
+    priv fn sha256_new() -> Option<std.ffi.MutPtr<u8>> = "bc_sha256_new"
+
+    /// sha256_update absorbs data into a streaming SHA-256 context.
+    priv fn sha256_update(context: std.ffi.MutPtr<u8>, data: [u8]) -> i32 = "bc_sha256_update"
+
+    /// sha256_clone duplicates a streaming SHA-256 context.
+    priv fn sha256_clone(context: std.ffi.MutPtr<u8>) -> Option<std.ffi.MutPtr<u8>> = "bc_sha256_clone"
+
+    /// sha256_final writes the 32-byte digest into out.
+    priv fn sha256_final(context: std.ffi.MutPtr<u8>, mut out: [u8]) -> i32 = "bc_sha256_final"
+
+    /// sha256_free releases a streaming SHA-256 context.
+    priv fn sha256_free(context: std.ffi.MutPtr<u8>) = "bc_sha256_free"
+
+    /// sha256_state_init initializes a 256-byte value-typed SHA-256 state buffer.
+    priv fn sha256_state_init(mut state: [u8]) -> i32 = "bc_sha256_state_init"
+
+    /// sha256_state_update absorbs data into a 256-byte SHA-256 state buffer.
+    priv fn sha256_state_update(mut state: [u8], data: [u8]) -> i32 = "bc_sha256_state_update"
+
+    /// sha256_state_sum computes the 32-byte digest from a 256-byte state buffer without mutating it.
+    priv fn sha256_state_sum(state: [u8], mut out: [u8]) -> i32 = "bc_sha256_state_sum"
+
+    /// blake3 hashes data, or derives key material when context is non-empty.
+    priv fn blake3(context: [u8], data: [u8], mut out: [u8]) -> i32 = "bc_blake3"
+
+    /// hmac_sha256 computes a 32-byte HMAC-SHA256 authentication tag.
+    priv fn hmac_sha256(key: [u8], data: [u8], mut out: [u8]) -> i32 = "bc_hmac_sha256"
+
+    /// hkdf_sha256 derives key material with RFC 5869 HKDF-SHA256.
+    priv fn hkdf_sha256(salt: [u8], ikm: [u8], info: [u8], mut out: [u8]) -> i32 = "bc_hkdf_sha256"
+
+    /// scrypt derives key material with RFC 7914 scrypt.
+    priv fn scrypt(password: [u8], salt: [u8], log_n: u32, r: u32, p: u32, mut out: [u8]) -> i32 = "bc_scrypt"
+
+    /// ed25519_public derives the 32-byte public key from a 32-byte seed.
+    priv fn ed25519_public(seed: [u8], mut out: [u8]) -> i32 = "bc_ed25519_public"
+
+    /// ed25519_sign signs message with a 32-byte seed.
+    priv fn ed25519_sign(seed: [u8], message: [u8], mut out: [u8]) -> i32 = "bc_ed25519_sign"
+
+    /// ed25519_verify verifies signature against public key and message.
+    priv fn ed25519_verify(key: [u8], message: [u8], signature: [u8]) -> i32 = "bc_ed25519_verify"
+
+    /// ed25519_to_x25519 converts an Ed25519 public key to an X25519 public key.
+    priv fn ed25519_to_x25519(key: [u8], mut out: [u8]) -> i32 = "bc_ed25519_to_x25519"
+
+    /// x25519_public derives the 32-byte public key from a 32-byte secret key.
+    priv fn x25519_public(key: [u8], mut out: [u8]) -> i32 = "bc_x25519_public"
+
+    /// x25519_shared computes a 32-byte shared secret and rejects all-zero outputs.
+    priv fn x25519_shared(key: [u8], peer: [u8], mut out: [u8]) -> i32 = "bc_x25519_shared"
+
+    /// hchacha20 derives a 32-byte subkey from a 32-byte key and 16-byte nonce.
+    priv fn hchacha20(key: [u8], nonce: [u8], mut out: [u8]) -> i32 = "bc_hchacha20"
+
+    /// aead_seal encrypts plain and appends the 16-byte tag.
+    priv fn aead_seal(kind: u32, key: [u8], nonce: [u8], associated: [u8], plain: [u8], mut out: [u8]) -> i32 = "bc_aead_seal"
+
+    /// aead_open verifies the 16-byte tag and decrypts sealed.
+    priv fn aead_open(kind: u32, key: [u8], nonce: [u8], associated: [u8], sealed: [u8], mut out: [u8]) -> i32 = "bc_aead_open"
+
+    /// aes256_block encrypts or decrypts one 16-byte block in place.
+    priv fn aes256_block(encrypt: u32, key: [u8], mut block: [u8]) -> i32 = "bc_aes256_block"
+
+    /// scalar_random generates a nonzero reduced Ristretto255 scalar.
+    priv fn scalar_random(mut out: [u8]) -> i32 = "bc_scalar_random"
+
+    /// scalar_check checks whether scalar is a reduced Ristretto255 scalar.
+    priv fn scalar_check(scalar: [u8]) -> i32 = "bc_scalar_check"
+
+    /// shamir_split splits secret into shares evaluated at IDs 1..=count.
+    priv fn shamir_split(secret: [u8], threshold: u32, mut values: [u8]) -> i32 = "bc_shamir_split"
+
+    /// shamir_recover interpolates shares at zero.
+    priv fn shamir_recover(ids: [u8], values: [u8], mut out: [u8]) -> i32 = "bc_shamir_recover"
+
+    /// tls_client_new builds a TLS 1.3 client context trusting the PEM roots.
+    priv fn tls_client_new(roots: [u8]) -> Option<std.ffi.MutPtr<u8>> = "bc_tls_client_new"
+
+    /// tls_server_new builds a TLS 1.3 server context from a PEM chain and key.
+    priv fn tls_server_new(chain: [u8], key: [u8]) -> Option<std.ffi.MutPtr<u8>> = "bc_tls_server_new"
+
+    /// tls_context_free releases a TLS context.
+    priv fn tls_context_free(context: std.ffi.MutPtr<u8>) = "bc_tls_context_free"
+
+    /// tls_connection_new creates a client connection to name, or a server connection when name is empty.
+    priv fn tls_connection_new(context: std.ffi.MutPtr<u8>, name: [u8]) -> Option<std.ffi.MutPtr<u8>> = "bc_tls_connection_new"
+
+    /// tls_connection_free releases a TLS connection.
+    priv fn tls_connection_free(connection: std.ffi.MutPtr<u8>) = "bc_tls_connection_free"
+
+    /// tls_handshake advances the TLS handshake.
+    priv fn tls_handshake(connection: std.ffi.MutPtr<u8>) -> i32 = "bc_tls_handshake"
+
+    /// tls_version returns the negotiated TLS protocol version.
+    priv fn tls_version(connection: std.ffi.MutPtr<u8>) -> i32 = "bc_tls_version"
+
+    /// tls_feed feeds encrypted peer bytes into the connection.
+    priv fn tls_feed(connection: std.ffi.MutPtr<u8>, data: [u8]) -> i32 = "bc_tls_feed"
+
+    /// tls_pending returns how many encrypted bytes are ready to drain.
+    priv fn tls_pending(connection: std.ffi.MutPtr<u8>) -> u64 = "bc_tls_pending"
+
+    /// tls_drain drains encrypted bytes into out.
+    priv fn tls_drain(connection: std.ffi.MutPtr<u8>, mut out: [u8]) -> i32 = "bc_tls_drain"
+
+    /// tls_write encrypts application bytes.
+    priv fn tls_write(connection: std.ffi.MutPtr<u8>, data: [u8]) -> i32 = "bc_tls_write"
+
+    /// tls_read decrypts application bytes into out.
+    priv fn tls_read(connection: std.ffi.MutPtr<u8>, mut out: [u8], mut read: std.ffi.CSize) -> i32 = "bc_tls_read"
+
+    /// tls_shutdown queues a TLS close_notify alert.
+    priv fn tls_shutdown(connection: std.ffi.MutPtr<u8>) -> i32 = "bc_tls_shutdown"
+
+    /// tls_self_signed generates a self-signed Ed25519 PEM certificate and key.
+    priv fn tls_self_signed(
+        seed: [u8],
+        name: [u8],
+        days: u32,
+        mut certificate: [u8],
+        mut certificate_length: std.ffi.CSize,
+        mut key: [u8],
+        mut key_length: std.ffi.CSize,
+    ) -> i32 = "bc_tls_self_signed"
+
+    /// quic_identity_new creates a QUIC TLS identity from an Ed25519 seed and extension.
+    priv fn quic_identity_new(seed: [u8], extension: [u8]) -> Option<std.ffi.MutPtr<u8>> = "bc_quic_identity_new"
+
+    /// quic_identity_free releases a QUIC identity.
+    priv fn quic_identity_free(identity: std.ffi.MutPtr<u8>) = "bc_quic_identity_free"
+
+    /// quic_new creates a QUIC endpoint.
+    priv fn quic_new(identity: std.ffi.MutPtr<u8>, mtu: u32, validate: u32) -> Option<std.ffi.MutPtr<u8>> = "bc_quic_new"
+
+    /// quic_free releases a QUIC endpoint.
+    priv fn quic_free(endpoint: std.ffi.MutPtr<u8>) = "bc_quic_free"
+
+    /// quic_feed queues an incoming datagram.
+    priv fn quic_feed(endpoint: std.ffi.MutPtr<u8>, address: [u8], port: u32, data: [u8]) -> i32 = "bc_quic_feed"
+
+    /// quic_drain takes the next outgoing datagram.
+    priv fn quic_drain(
+        endpoint: std.ffi.MutPtr<u8>,
+        mut address: [u8],
+        mut address_length: std.ffi.CSize,
+        mut port: u32,
+        mut out: [u8],
+        mut length: std.ffi.CSize,
+    ) -> i32 = "bc_quic_drain"
+
+    /// quic_tick processes queued datagrams and timers.
+    priv fn quic_tick(endpoint: std.ffi.MutPtr<u8>) -> i32 = "bc_quic_tick"
+
+    /// quic_timeout returns microseconds until the next QUIC timer.
+    priv fn quic_timeout(endpoint: std.ffi.MutPtr<u8>) -> u64 = "bc_quic_timeout"
+
+    /// quic_dial starts a new outgoing QUIC connection.
+    priv fn quic_dial(endpoint: std.ffi.MutPtr<u8>, address: [u8], port: u32, idle_ms: u64) -> Option<std.ffi.MutPtr<u8>> = "bc_quic_dial"
+
+    /// quic_accept returns the next incoming QUIC connection.
+    priv fn quic_accept(endpoint: std.ffi.MutPtr<u8>) -> Option<std.ffi.MutPtr<u8>> = "bc_quic_accept"
+
+    /// quic_release frees a QUIC connection or stream handle.
+    priv fn quic_release(handle: std.ffi.MutPtr<u8>) = "bc_quic_release"
+
+    /// quic_handshake advances a QUIC connection handshake.
+    priv fn quic_handshake(connection: std.ffi.MutPtr<u8>) -> i32 = "bc_quic_handshake"
+
+    /// quic_closed returns 1 once the QUIC connection has closed.
+    priv fn quic_closed(connection: std.ffi.MutPtr<u8>) -> i32 = "bc_quic_closed"
+
+    /// quic_certificate copies the peer certificate public key and extension.
+    priv fn quic_certificate(
+        connection: std.ffi.MutPtr<u8>,
+        mut key: [u8],
+        mut key_length: std.ffi.CSize,
+        mut extension: [u8],
+        mut extension_length: std.ffi.CSize,
+    ) -> i32 = "bc_quic_certificate"
+
+    /// quic_close initiates closing a QUIC connection.
+    priv fn quic_close(connection: std.ffi.MutPtr<u8>, code: u64, force: u32) -> i32 = "bc_quic_close"
+
+    /// quic_open_stream opens a bidirectional QUIC stream.
+    priv fn quic_open_stream(connection: std.ffi.MutPtr<u8>) -> Option<std.ffi.MutPtr<u8>> = "bc_quic_open_stream"
+
+    /// quic_accept_stream accepts the next bidirectional QUIC stream.
+    priv fn quic_accept_stream(connection: std.ffi.MutPtr<u8>) -> Option<std.ffi.MutPtr<u8>> = "bc_quic_accept_stream"
+
+    /// quic_write writes bytes to a QUIC stream.
+    priv fn quic_write(stream: std.ffi.MutPtr<u8>, data: [u8], mut written: std.ffi.CSize) -> i32 = "bc_quic_write"
+
+    /// quic_read reads bytes from a QUIC stream.
+    priv fn quic_read(stream: std.ffi.MutPtr<u8>, mut out: [u8], mut read: std.ffi.CSize) -> i32 = "bc_quic_read"
+
+    /// quic_finish concludes the send side of a QUIC stream.
+    priv fn quic_finish(stream: std.ffi.MutPtr<u8>) -> i32 = "bc_quic_finish"
+
+    /// quic_reset resets the send side of a QUIC stream.
+    priv fn quic_reset(stream: std.ffi.MutPtr<u8>, code: u64) = "bc_quic_reset"
+}
+
+/// check converts a nonzero shim status code into CryptoError.
+priv fn check(status: i32) fails { CryptoError } {
+    // Match the enum constants in native/api.h.
+    if status == 0 { return }
+    if status == -1 { fail .Unavailable }
+    if status == -2 { fail .InvalidInput }
+    if status == -4 { fail .Refused }
+    fail .Failed
+}
+
+/// backend_from_id maps a numeric backend ID from C to Backend.
+priv fn backend_from_id(id: u32) -> Backend {
+    match id {
+        1 => .Libsodium
+        2 => .Rustls
+        3 => .BoringSsl
+        4 => .OpenSsl
+        _ => .None
+    }
+}
+
+/// capability_id maps Capability to its numeric ID in native/api.h.
+priv fn capability_id(cap: Capability) -> u32 {
+    match cap {
+        .Random => 1
+        .Sha256 => 2
+        .Sha512 => 3
+        .Sha1 => 4
+        .HmacSha256 => 5
+        .HkdfSha256 => 6
+        .Scrypt => 7
+        .Ed25519 => 8
+        .X25519 => 9
+        .ChaCha20Poly1305 => 10
+        .Aes256Gcm => 11
+        .XChaCha20Poly1305 => 12
+        .Aes256Block => 13
+        .Shamir => 14
+        .Tls => 15
+        .Quic => 16
+    }
+}
+
+/// available_backends returns all loaded backends in priority order.
+pub fn available_backends() -> Vec<Backend> needs { Native } {
+    // Probe the bitmask once and collect backends from highest to lowest priority.
+    let mask = Native.available_backends()
+    let found: Vec<Backend> = []
+    if (mask & 1u32) != 0 { found.push(.Libsodium) }
+    if (mask & 2u32) != 0 { found.push(.Rustls) }
+    if (mask & 4u32) != 0 { found.push(.BoringSsl) }
+    if (mask & 8u32) != 0 { found.push(.OpenSsl) }
+    found
+}
+
+/// has_quic reports whether OpenSSL 3.5+ QUIC support is loaded.
+pub fn has_quic() -> bool needs { Native } { (Native.available_backends() & 16u32) != 0 }
+
+/// backend_for reports which backend currently handles cap.
+pub fn backend_for(cap: Capability) -> Backend needs { Native } { backend_from_id(Native.backend_for(capability_id(cap))) }
+
+/// random_bytes returns length cryptographically secure random bytes.
+pub fn random_bytes(length: u64) -> Vec<u8> needs { Native } fails { CryptoError } {
+    let bytes: Vec<u8> = Vec.filled(length, 0u8)
+    check(Native.random(mut bytes[..]))?
+    bytes
+}
+
+/// cleanse overwrites secret bytes in place with zeros.
+pub fn cleanse(mut data: [u8]) needs { Native } { let _ = Native.cleanse(mut data) }
+
+/// constant_time_eq reports whether left and right contain identical bytes in constant time.
+pub fn constant_time_eq(left: [u8], right: [u8]) -> bool needs { Native } { Native.constant_time_eq(left, right) == 1 }

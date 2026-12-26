@@ -1,0 +1,41 @@
+namespace blood_crypto
+
+/// QuicStream is a bidirectional QUIC stream on a connection.
+pub linear struct QuicStream {
+    /// handle is the native QUIC stream pointer.
+    priv handle: std.ffi.MutPtr<u8>
+}
+
+/// write sends as many bytes from data as fit in the stream window.
+pub fn QuicStream.write(mut stream: QuicStream, data: [u8]) -> (QuicStep, u64) needs { Native } fails { CryptoError } {
+    let written = std.ffi.CSize.from_u64(0)
+    let step = quic_step(Native.quic_write(stream.handle, data, mut written))?
+    (step, written.to_u64())
+}
+
+/// read receives up to max_bytes from the stream.
+pub fn QuicStream.read(mut stream: QuicStream, max_bytes: u64) -> (QuicStep, Vec<u8>) needs { Native } fails { CryptoError } {
+    // Read into a sized buffer.
+    let out: Vec<u8> = Vec.filled(max_bytes, 0u8)
+    let read = std.ffi.CSize.from_u64(0)
+    let step = quic_step(Native.quic_read(stream.handle, mut out[..], mut read))?
+    let count = read.to_u64()
+
+    // Slice to the exact number of bytes read.
+    if count == 0 { return (step, []) }
+    (step, out[..count].to_vec())
+}
+
+/// finish closes the send side of the stream.
+pub fn QuicStream.finish(mut stream: QuicStream) needs { Native } fails { CryptoError } {
+    check(Native.quic_finish(stream.handle))?
+}
+
+/// reset aborts the send side of the stream with code.
+pub fn QuicStream.reset(mut stream: QuicStream, code: u64) needs { Native } { Native.quic_reset(stream.handle, code) }
+
+/// free releases the QuicStream handle.
+pub fn QuicStream.free(move stream: QuicStream) needs { Native } {
+    let QuicStream { handle } = move stream
+    Native.quic_release(handle)
+}

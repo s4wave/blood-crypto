@@ -1,0 +1,25 @@
+namespace blood_crypto
+
+/// TlsServerConfig holds a TLS 1.3 server context with a PEM chain and private key.
+pub linear struct TlsServerConfig {
+    /// handle is the native TLS context pointer.
+    priv handle: std.ffi.MutPtr<u8>
+}
+
+/// new creates a TLS 1.3 server configuration from a PEM certificate chain and private key.
+pub fn TlsServerConfig.new(chain_pem: [u8], key_pem: [u8]) -> TlsServerConfig needs { Native } fails { CryptoError } {
+    let .Some(handle) = Native.tls_server_new(chain_pem, key_pem) else { fail .Failed }
+    TlsServerConfig { handle }
+}
+
+/// accept creates a server TlsConnection.
+pub fn TlsServerConfig.accept(config: TlsServerConfig) -> TlsConnection needs { Native } fails { CryptoError } {
+    let .Some(handle) = Native.tls_connection_new(config.handle, []) else { fail .Failed }
+    TlsConnection { handle }
+}
+
+/// free releases the server TLS configuration.
+pub fn TlsServerConfig.free(move config: TlsServerConfig) needs { Native } {
+    let TlsServerConfig { handle } = move config
+    Native.tls_context_free(handle)
+}

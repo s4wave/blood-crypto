@@ -1,0 +1,250 @@
+namespace blood_crypto
+
+/// to_hex encodes bytes as a lowercase hexadecimal string.
+priv fn to_hex(bytes: [u8]) -> str { std.enc.hex_str(bytes) }
+
+test "backends: reports installed backends in priority order" {
+    provide { Native } {
+        let backends = available_backends()
+        assert backends.len() > 0
+        assert backend_for(.Random) != .None
+        assert backend_for(.Sha256) != .None
+        assert backend_for(.Ed25519) != .None
+        assert backend_for(.X25519) != .None
+        assert backend_for(.ChaCha20Poly1305) != .None
+        if backends[0] == .Libsodium {
+            assert backend_for(.Random) == .Libsodium
+            assert backend_for(.Sha256) == .Libsodium
+            assert backend_for(.Ed25519) == .Libsodium
+            assert backend_for(.ChaCha20Poly1305) == .Libsodium
+        }
+    }
+}
+
+test "random, cleanse, and constant_time_eq" {
+    provide { Native } {
+        let a = random_bytes(32)?
+        let b = random_bytes(32)?
+        assert a.len() == 32
+        assert b.len() == 32
+        assert !constant_time_eq(a, b)
+        assert constant_time_eq(a, a.clone())
+        assert !constant_time_eq(a, [1u8, 2u8])
+
+        let secret = Vec.filled(32, 0xa5u8)
+        cleanse(mut secret[..])
+        assert constant_time_eq(secret, Vec.filled(32, 0u8))
+    }
+}
+
+test "digests: SHA-256, streaming SHA-256 snapshot, SHA-1, SHA-512, BLAKE3" {
+    provide { Native } {
+        assert to_hex(sha256(std.bytes.of_str("abc"))?) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        assert to_hex(sha1(std.bytes.of_str("abc"))?) == "a9993e364706816aba3e25717850c26c9cd0d89d"
+        assert to_hex(sha512(std.bytes.of_str("abc"))?) ==
+            "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f"
+
+        let hasher = Sha256.new()?
+        let u1 = try hasher.update(std.bytes.of_str("a"))
+        let mid = try hasher.snapshot()
+        let u2 = try hasher.update(std.bytes.of_str("bc"))
+        let full = hasher.finish()?
+        assert u1 is .Ok(_)
+        assert u2 is .Ok(_)
+        let .Ok(mid_bytes) = mid else { assert false; return }
+        assert to_hex(mid_bytes) == "ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb"
+        assert to_hex(full) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+
+        let vstate = sha256_state_init()?
+        sha256_state_update(mut vstate[..], std.bytes.of_str("a"))?
+        assert to_hex(sha256_state_sum(vstate)?) == "ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb"
+        sha256_state_update(mut vstate[..], std.bytes.of_str("bc"))?
+        assert to_hex(sha256_state_sum(vstate)?) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+
+        assert to_hex(blake3([])?) == "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262"
+        let derived = blake3_derive_key("blood-crypto test context", std.bytes.of_str("input"))?
+        assert derived.len() == 32
+        assert derived == blake3_derive_key("blood-crypto test context", std.bytes.of_str("input"))?
+        assert derived != blake3_derive_key("other context", std.bytes.of_str("input"))?
+    }
+}
+
+test "HMAC-SHA256 (RFC 4231) and HKDF-SHA256 (RFC 5869)" {
+    provide { Native } {
+        // RFC 4231 Test Case 2.
+        let mac = hmac_sha256(std.bytes.of_str("Jefe"), std.bytes.of_str("what do ya want for nothing?"))?
+        assert to_hex(mac) == "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+
+        // RFC 5869 Test Case 1 (with salt and info).
+        let ikm = std.enc.hex_decode_vec("0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b")?
+        let salt = std.enc.hex_decode_vec("000102030405060708090a0b0c")?
+        let info = std.enc.hex_decode_vec("f0f1f2f3f4f5f6f7f8f9")?
+        let okm = hkdf_sha256(salt, ikm, info, 42)?
+        assert to_hex(okm) == "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865"
+
+        // RFC 5869 Test Case 3 (empty salt, empty info).
+        let okm3 = hkdf_sha256([], ikm, [], 42)?
+        assert to_hex(okm3) == "8da4e775a563c18f715f802a063c5a31b8a11f5c5ee1879ec3454e5f3c738d2d9d201395faa4b61a96c8"
+    }
+}
+
+test "scrypt (RFC 7914)" {
+    provide { Native } {
+        let empty = scrypt([], [], 4, 1, 1, 64)?
+        assert to_hex(empty) ==
+            "77d6576238657b203b19ca42c18a0497f16b4844e3074ae8dfdffa3fede21442fcd0069ded0948f8326a753a0fc81f17e8d3e0fb2e0d3628cf35e20c38d18906"
+        let salty = scrypt(std.bytes.of_str("password"), std.bytes.of_str("NaCl"), 10, 8, 16, 64)?
+        assert to_hex(salty) ==
+            "fdbabe1c9d3472007856e7190d01e9fe7c6ad7cbc8237830e77376634b3731622eaf30d92e22a3886ff109279d9830dac727afb94a83ee6d8360cbdfa2cc0640"
+        assert (try scrypt(std.bytes.of_str("x"), std.bytes.of_str("x"), 0, 8, 1, 32)) is .Err(.InvalidInput)
+        assert (try scrypt(std.bytes.of_str("x"), std.bytes.of_str("x"), 21, 8, 1, 32)) is .Err(.InvalidInput)
+    }
+}
+
+test "Ed25519 (RFC 8032), X25519 (RFC 7748), and Ed25519-to-X25519" {
+    provide { Native } {
+        // RFC 8032 Section 7.1 Test 1 (empty message).
+        let seed = std.enc.hex_decode_vec("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")?
+        let pk = ed25519_public(seed)?
+        assert to_hex(pk) == "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
+        let sig = ed25519_sign(seed, [])?
+        assert to_hex(sig) ==
+            "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b"
+        ed25519_verify(pk, [], sig)?
+
+        // Tampered signature must be refused.
+        let bad = sig.clone()
+        bad[0] = bad[0] ^ 1u8
+        assert (try ed25519_verify(pk, [], bad)) is .Err(.Refused)
+
+        // RFC 7748 Section 6.1 X25519 shared secret.
+        let alice_sk = std.enc.hex_decode_vec("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a")?
+        let bob_sk = std.enc.hex_decode_vec("5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb")?
+        let alice_pk = x25519_public(alice_sk)?
+        let bob_pk = x25519_public(bob_sk)?
+        assert to_hex(alice_pk) == "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a"
+        assert to_hex(bob_pk) == "de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f"
+        let shared = x25519_shared(alice_sk, bob_pk)?
+        assert to_hex(shared) == "4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742"
+        assert shared == x25519_shared(bob_sk, alice_pk)?
+
+        // Low-order all-zero peer key must be refused.
+        assert (try x25519_shared(alice_sk, Vec.filled(32, 0u8))) is .Err(.Refused)
+
+        // Ed25519 public key -> X25519 public key conversion.
+        let xpk = ed25519_to_x25519(pk)?
+        assert xpk.len() == 32
+        let sha_seed = sha512(seed)?
+        assert xpk == x25519_public(sha_seed[..32])?
+    }
+}
+
+test "AEAD (ChaCha20-Poly1305, AES-256-GCM, XChaCha20-Poly1305), HChaCha20, AES-256 block" {
+    provide { Native } {
+        let key = std.enc.hex_decode_vec("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")?
+        let nonce12 = std.enc.hex_decode_vec("000102030405060708090a0b")?
+        let nonce16 = std.enc.hex_decode_vec("000000090000004a0000000031415927")?
+        let nonce24 = std.enc.hex_decode_vec("404142434445464748494a4b4c4d4e4f5051525354555657")?
+        let ad = std.bytes.of_str("associated-data")
+        let plain = std.bytes.of_str("hello blood-crypto")
+
+        for cipher in [Aead.ChaCha20Poly1305, Aead.Aes256Gcm] {
+            let sealed = cipher.seal(key, nonce12, ad, plain)?
+            assert sealed.len() == plain.len() + AEAD_TAG_LENGTH
+            assert cipher.open(key, nonce12, ad, sealed)? == plain
+            let tampered = sealed.clone()
+            tampered[0] = tampered[0] ^ 1u8
+            assert (try cipher.open(key, nonce12, ad, tampered)) is .Err(.Refused)
+        }
+
+        // HChaCha20 (draft-irtf-cfrg-xchacha Section 2.2.1).
+        let subkey = hchacha20(key, nonce16)?
+        assert to_hex(subkey) == "82413b4227b27bfed30e42508a877d73a0f9e4d58a74a853c12ec41326d3ecdc"
+
+        // XChaCha20-Poly1305 round-trip.
+        let xsealed = Aead.XChaCha20Poly1305.seal(key, nonce24, ad, plain)?
+        assert Aead.XChaCha20Poly1305.open(key, nonce24, ad, xsealed)? == plain
+
+        // AES-256 single block (FIPS 197 Appendix C.3).
+        let block = std.enc.hex_decode_vec("00112233445566778899aabbccddeeff")?
+        let copy = block.clone()
+        aes256_block_encrypt(key, mut copy[..])?
+        assert to_hex(copy) == "8ea2b7ca516745bfeafc49904b496089"
+        aes256_block_decrypt(key, mut copy[..])?
+        assert copy == block
+    }
+}
+
+test "Ristretto255 scalars and Shamir secret sharing" {
+    provide { Native } {
+        let secret = scalar_random()?
+        scalar_check(secret)?
+        assert (try scalar_check(Vec.filled(32, 0xffu8))) is .Err(.Refused)
+
+        let shares = shamir_split(secret, 2, 5)?
+        assert shares.len() == 5 * SCALAR_LENGTH
+
+        // Recover from shares 1, 3, 5 (threshold + 1 = 3).
+        let ids: Vec<u8> = []
+        let vals: Vec<u8> = []
+        for idx in [1u8, 3u8, 5u8] {
+            let id = Vec.filled(32, 0u8)
+            id[0] = idx
+            ids.append_copy(id)
+            let start = (idx.to_u64() - 1) * SCALAR_LENGTH
+            vals.append_copy(shares[start..start + SCALAR_LENGTH].to_vec())
+        }
+        assert shamir_recover(ids, vals)? == secret
+    }
+}
+
+test "TLS 1.3 handshake and encrypted data exchange" {
+    provide { Native } {
+        let seed = random_bytes(32)?
+        let cert = tls_self_signed(seed, "localhost", 7)?
+        let server_cfg = TlsServerConfig.new(cert.certificate_pem, cert.key_pem)?
+        let server = try server_cfg.accept()
+        server_cfg.free()
+        let .Ok(server) = server else { assert false; return }
+
+        let client_cfg = try TlsClientConfig.new(cert.certificate_pem)
+        let .Ok(client_cfg) = client_cfg else { server.free(); assert false; return }
+        let client = try client_cfg.connect("localhost")
+        client_cfg.free()
+        let .Ok(client) = client else { server.free(); assert false; return }
+
+        let mut_done = false
+        let failed = false
+        loop (step: u64 = 0) {
+            if step >= 16 { break }
+            let .Ok(cs) = (try client.handshake()) else { failed = true; break }
+            let .Ok(to_server) = (try client.drain()) else { failed = true; break }
+            if to_server.len() > 0 && (try server.feed(to_server)) is .Err(_) { failed = true; break }
+            let .Ok(ss) = (try server.handshake()) else { failed = true; break }
+            let .Ok(to_client) = (try server.drain()) else { failed = true; break }
+            if to_client.len() > 0 && (try client.feed(to_client)) is .Err(_) { failed = true; break }
+            if cs == .Ready && ss == .Ready {
+                mut_done = true
+                break
+            }
+            continue(step + 1)
+        }
+        let version = client.version()
+        let w = try client.write(std.bytes.of_str("ping"))
+        let drained = try client.drain()
+        let fed = if drained is .Ok(bytes) { (try server.feed(bytes)) is .Ok(_) } else { false }
+        let read_res = try server.read(64)
+
+        client.free()
+        server.free()
+
+        assert !failed
+        assert mut_done
+        assert version == 0x0304
+        assert w is .Ok(.Ready)
+        assert fed
+        let .Ok((rstep, data)) = read_res else { assert false; return }
+        assert rstep == .Ready
+        assert data == std.bytes.of_str("ping")
+    }
+}
