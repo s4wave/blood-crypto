@@ -83,8 +83,8 @@ Package {
                 "native/field.c",
                 "native/tls.c",
                 "native/quic.c",
+                "native/blake3_dispatch.c",
                 "blake3/blake3.c",
-                "blake3/blake3_dispatch.c",
                 "blake3/blake3_portable.c",
             ]
             c_flags: [
@@ -92,11 +92,6 @@ Package {
                 "-O2",
                 "-Wall",
                 "-Wextra",
-                "-DBLAKE3_NO_SSE2",
-                "-DBLAKE3_NO_SSE41",
-                "-DBLAKE3_NO_AVX2",
-                "-DBLAKE3_NO_AVX512",
-                "-DBLAKE3_USE_NEON=0",
             ]
         }
     }
