@@ -168,6 +168,15 @@ test "AEAD (ChaCha20-Poly1305, AES-256-GCM, XChaCha20-Poly1305), HChaCha20, AES-
             assert (try cipher.open(key, nonce12, ad, tampered)) is .Err(.Refused)
         }
 
+        // An empty message still has a tag, which covers the associated data.
+        for cipher in [Aead.ChaCha20Poly1305, Aead.Aes256Gcm, Aead.XChaCha20Poly1305] {
+            let nonce = if cipher == .XChaCha20Poly1305 { nonce24 } else { nonce12 }
+            let sealed = cipher.seal(key, nonce, ad, [])?
+            assert sealed.len() == AEAD_TAG_LENGTH
+            assert cipher.open(key, nonce, ad, sealed)?.len() == 0
+            assert (try cipher.open(key, nonce, [], sealed)) is .Err(.Refused)
+        }
+
         // HChaCha20 (draft-irtf-cfrg-xchacha Section 2.2.1).
         let subkey = hchacha20(key, nonce16)?
         assert to_hex(subkey) == "82413b4227b27bfed30e42508a877d73a0f9e4d58a74a853c12ec41326d3ecdc"

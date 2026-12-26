@@ -587,11 +587,11 @@ static int evp_aead_seal_openssl(const struct bc_evp_api *e, uint32_t kind, cons
   if (cipher == NULL) return BC_ERR_INVALID;
   e->ERR_clear_error();
   EVP_CIPHER_CTX *ctx = e->EVP_CIPHER_CTX_new();
-  int n = 0, tail = 0;
+  int covered = 0, n = 0, tail = 0; /* covered receives ad_len and is not output length. */
   int ok = ctx != NULL && e->EVP_CipherInit_ex(ctx, cipher, NULL, NULL, NULL, 1) == 1 &&
            e->EVP_CIPHER_CTX_ctrl(ctx, CTRL_SET_IVLEN, NONCE_SIZE, NULL) == 1 &&
            e->EVP_CipherInit_ex(ctx, NULL, NULL, key, nonce, 1) == 1 &&
-           (ad_len == 0 || e->EVP_CipherUpdate(ctx, NULL, &n, ad, (int)ad_len) == 1) &&
+           (ad_len == 0 || e->EVP_CipherUpdate(ctx, NULL, &covered, ad, (int)ad_len) == 1) &&
            (in_len == 0 || e->EVP_CipherUpdate(ctx, out, &n, in, (int)in_len) == 1) &&
            e->EVP_CipherFinal_ex(ctx, out + n, &tail) == 1 && (size_t)n + (size_t)tail == in_len &&
            e->EVP_CIPHER_CTX_ctrl(ctx, CTRL_GET_TAG, TAG_SIZE, out + in_len) == 1;
@@ -611,11 +611,11 @@ static int evp_aead_open_openssl(const struct bc_evp_api *e, uint32_t kind, cons
   uint8_t tag[TAG_SIZE], none[1];
   memcpy(tag, in + out_len, TAG_SIZE);
   uint8_t *plain = out_len == 0 ? none : out;
-  int n = 0, tail = 0;
+  int covered = 0, n = 0, tail = 0; /* covered receives ad_len and is not output length. */
   int ok = ctx != NULL && e->EVP_CipherInit_ex(ctx, cipher, NULL, NULL, NULL, 0) == 1 &&
            e->EVP_CIPHER_CTX_ctrl(ctx, CTRL_SET_IVLEN, NONCE_SIZE, NULL) == 1 &&
            e->EVP_CipherInit_ex(ctx, NULL, NULL, key, nonce, 0) == 1 &&
-           (ad_len == 0 || e->EVP_CipherUpdate(ctx, NULL, &n, ad, (int)ad_len) == 1) &&
+           (ad_len == 0 || e->EVP_CipherUpdate(ctx, NULL, &covered, ad, (int)ad_len) == 1) &&
            (out_len == 0 || e->EVP_CipherUpdate(ctx, plain, &n, in, (int)out_len) == 1) &&
            e->EVP_CIPHER_CTX_ctrl(ctx, CTRL_SET_TAG, TAG_SIZE, tag) == 1 &&
            e->EVP_CipherFinal_ex(ctx, plain + n, &tail) == 1 && (size_t)n + (size_t)tail == out_len;
