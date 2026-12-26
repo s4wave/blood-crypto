@@ -18,6 +18,17 @@ test "backends: reports installed backends in priority order" {
             assert backend_for(.Ed25519) == .Libsodium
             assert backend_for(.ChaCha20Poly1305) == .Libsodium
         }
+        let has_boring = false
+        let has_rustls = false
+        for b in backends {
+            if b == .BoringSsl { has_boring = true }
+            if b == .Rustls { has_rustls = true }
+        }
+        if has_boring {
+            assert backend_for(.Sha1) == .BoringSsl
+            assert backend_for(.Aes256Block) == .BoringSsl
+            if !has_rustls { assert backend_for(.Tls) == .BoringSsl }
+        }
     }
 }
 

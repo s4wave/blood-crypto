@@ -342,8 +342,9 @@ typedef struct {
   X(int, BN_mod_exp, (BIGNUM *, const BIGNUM *, const BIGNUM *, const BIGNUM *, BN_CTX *))           \
   X(BIGNUM *, BN_mod_inverse, (BIGNUM *, const BIGNUM *, const BIGNUM *, BN_CTX *))                  \
   X(int, BN_rand_range, (BIGNUM *, const BIGNUM *))                                                  \
-  X(BIGNUM *, BN_lebin2bn, (const unsigned char *, int, BIGNUM *))                                   \
-  X(int, BN_bn2lebinpad, (const BIGNUM *, unsigned char *, int))                                     \
+  X(BIGNUM *, BN_bin2bn, (const unsigned char *, size_t, BIGNUM *))                                  \
+  X(size_t, BN_bn2bin, (const BIGNUM *, unsigned char *))                                            \
+  X(int, BN_num_bits, (const BIGNUM *))                                                              \
   X(BIO *, BIO_new, (const BIO_METHOD *))                                                            \
   X(const BIO_METHOD *, BIO_s_mem, (void))                                                           \
   X(BIO *, BIO_new_mem_buf, (const void *, int))                                                     \
@@ -367,7 +368,7 @@ typedef struct {
   X(X509_NAME *, X509_get_subject_name, (const X509 *))                                              \
   X(int, X509_NAME_add_entry_by_txt, (X509_NAME *, const char *, int, const unsigned char *, int, int, int)) \
   X(int, X509_set_issuer_name, (X509 *, const X509_NAME *))                                          \
-  X(X509_EXTENSION *, X509V3_EXT_conf_nid, (void *, void *, int, const char *))                      \
+  X(X509_EXTENSION *, X509V3_EXT_nconf_nid, (void *, void *, int, const char *))                     \
   X(void, X509_EXTENSION_free, (X509_EXTENSION *))                                                   \
   X(int, X509_add_ext, (X509 *, X509_EXTENSION *, int))                                              \
   X(int, X509_sign, (X509 *, EVP_PKEY *, const EVP_MD *))                                            \
@@ -378,7 +379,6 @@ typedef struct {
   X(const SSL_METHOD *, TLS_server_method, (void))                                                   \
   X(SSL_CTX *, SSL_CTX_new, (const SSL_METHOD *))                                                    \
   X(void, SSL_CTX_free, (SSL_CTX *))                                                                 \
-  X(long, SSL_CTX_ctrl, (SSL_CTX *, int, long, void *))                                              \
   X(void, SSL_CTX_set_verify, (SSL_CTX *, int, void *))                                              \
   X(X509_STORE *, SSL_CTX_get_cert_store, (const SSL_CTX *))                                         \
   X(int, SSL_CTX_use_certificate, (SSL_CTX *, X509 *))                                               \
@@ -386,7 +386,6 @@ typedef struct {
   X(int, SSL_CTX_check_private_key, (const SSL_CTX *))                                               \
   X(SSL *, SSL_new, (SSL_CTX *))                                                                     \
   X(void, SSL_free, (SSL *))                                                                         \
-  X(long, SSL_ctrl, (SSL *, int, long, void *))                                                      \
   X(int, SSL_set1_host, (SSL *, const char *))                                                       \
   X(void, SSL_set_bio, (SSL *, BIO *, BIO *))                                                        \
   X(BIO *, SSL_get_rbio, (const SSL *))                                                              \
@@ -400,7 +399,7 @@ typedef struct {
   X(int, SSL_get_error, (const SSL *, int))                                                          \
   X(int, SSL_version, (const SSL *))
 
-/* BoringSSL-specific functions. */
+/* BoringSSL-specific crypto functions. */
 #define BC_BORINGSSL_EXTRA_FUNCTIONS(X)                                                              \
   X(int, HKDF, (uint8_t *, size_t, const EVP_MD *, const uint8_t *, size_t, const uint8_t *, size_t, const uint8_t *, size_t)) \
   X(const EVP_AEAD *, EVP_aead_aes_256_gcm, (void))                                                  \
@@ -409,8 +408,20 @@ typedef struct {
   X(EVP_AEAD_CTX *, EVP_AEAD_CTX_new, (const EVP_AEAD *, const uint8_t *, size_t, size_t))           \
   X(void, EVP_AEAD_CTX_free, (EVP_AEAD_CTX *))                                                       \
   X(int, EVP_AEAD_CTX_seal, (const EVP_AEAD_CTX *, uint8_t *, size_t *, size_t, const uint8_t *, size_t, const uint8_t *, size_t, const uint8_t *, size_t)) \
-  X(int, EVP_AEAD_CTX_open, (const EVP_AEAD_CTX *, uint8_t *, size_t *, size_t, const uint8_t *, size_t, const uint8_t *, size_t, const uint8_t *, size_t)) \
-  X(void, CRYPTO_hchacha20, (uint8_t *, const uint8_t *, const uint8_t *))
+  X(int, EVP_AEAD_CTX_open, (const EVP_AEAD_CTX *, uint8_t *, size_t *, size_t, const uint8_t *, size_t, const uint8_t *, size_t, const uint8_t *, size_t))
+
+/* BoringSSL-specific SSL functions (BoringSSL exports these directly instead of SSL_CTX_ctrl). */
+#define BC_BORINGSSL_SSL_FUNCTIONS(X)                                                                \
+  X(int, SSL_CTX_set_min_proto_version, (SSL_CTX *, uint16_t))                                       \
+  X(int, SSL_CTX_set_max_proto_version, (SSL_CTX *, uint16_t))                                       \
+  X(int, SSL_CTX_add_extra_chain_cert, (SSL_CTX *, X509 *))                                          \
+  X(int, SSL_CTX_set_verify_algorithm_prefs, (SSL_CTX *, const uint16_t *, size_t))                  \
+  X(int, SSL_set_tlsext_host_name, (SSL *, const char *))
+
+/* OpenSSL 3/4-specific SSL functions. */
+#define BC_OPENSSL_SSL_FUNCTIONS(X)                                                                  \
+  X(long, SSL_CTX_ctrl, (SSL_CTX *, int, long, void *))                                              \
+  X(long, SSL_ctrl, (SSL *, int, long, void *))
 
 /* OpenSSL 3/4-specific functions. */
 #define BC_OPENSSL_EXTRA_FUNCTIONS(X)                                                                \
@@ -486,9 +497,12 @@ struct bc_evp_api {
   BC_COMMON_CRYPTO_FUNCTIONS(BC_FIELD)
   BC_COMMON_SSL_FUNCTIONS(BC_FIELD)
   BC_BORINGSSL_EXTRA_FUNCTIONS(BC_FIELD)
+  BC_BORINGSSL_SSL_FUNCTIONS(BC_FIELD)
   BC_OPENSSL_EXTRA_FUNCTIONS(BC_FIELD)
+  BC_OPENSSL_SSL_FUNCTIONS(BC_FIELD)
   BC_QUIC_CRYPTO_FUNCTIONS(BC_FIELD)
   BC_QUIC_SSL_FUNCTIONS(BC_FIELD)
+  void (*CRYPTO_hchacha20)(uint8_t *, const uint8_t *, const uint8_t *);
 #undef BC_FIELD
 };
 
@@ -504,6 +518,10 @@ const struct bc_evp_api *bc_evp_any(void);
 
 /* Returns BoringSSL with SSL if available, else OpenSSL with SSL, else NULL. */
 const struct bc_evp_api *bc_evp_ssl_any(void);
+
+/* Key type NIDs differ between BoringSSL (948/949) and OpenSSL 3 (1034/1087). */
+static inline int bc_nid_ed25519(const struct bc_evp_api *e) { return e->is_boringssl ? 949 : 1087; }
+static inline int bc_nid_x25519(const struct bc_evp_api *e) { return e->is_boringssl ? 948 : 1034; }
 
 /* Non-elided memory zeroing that always works, even with no backend loaded. */
 void bc_volatile_zero(uint8_t *data, size_t len);

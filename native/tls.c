@@ -123,10 +123,23 @@ static void rustls_pump_tx(struct bc_tls_conn *c) {
  * BoringSSL / OpenSSL helpers
  * ------------------------------------------------------------------------- */
 static SSL_CTX *evp_new_context(const struct bc_evp_api *e, const SSL_METHOD *method) {
+  static const uint16_t boring_verify_prefs[] = {
+      0x0807, /* SSL_SIGN_ED25519 */
+      0x0403, /* SSL_SIGN_ECDSA_SECP256R1_SHA256 */
+      0x0503, /* SSL_SIGN_ECDSA_SECP384R1_SHA384 */
+      0x0804, /* SSL_SIGN_RSA_PSS_RSAE_SHA256 */
+      0x0805, /* SSL_SIGN_RSA_PSS_RSAE_SHA384 */
+      0x0806, /* SSL_SIGN_RSA_PSS_RSAE_SHA512 */
+  };
   SSL_CTX *ctx = e->SSL_CTX_new(method);
-  if (ctx != NULL && e->SSL_CTX_ctrl(ctx, CTRL_SET_MIN_PROTO, TLS1_3, NULL) == 1 &&
-      e->SSL_CTX_ctrl(ctx, CTRL_SET_MAX_PROTO, TLS1_3, NULL) == 1)
-    return ctx;
+  if (ctx == NULL) return NULL;
+  int ok = e->is_boringssl ? (e->SSL_CTX_set_min_proto_version(ctx, TLS1_3) == 1 &&
+                              e->SSL_CTX_set_max_proto_version(ctx, TLS1_3) == 1 &&
+                              e->SSL_CTX_set_verify_algorithm_prefs(ctx, boring_verify_prefs,
+                                                                    sizeof boring_verify_prefs / sizeof boring_verify_prefs[0]) == 1)
+                           : (e->SSL_CTX_ctrl(ctx, CTRL_SET_MIN_PROTO, TLS1_3, NULL) == 1 &&
+                              e->SSL_CTX_ctrl(ctx, CTRL_SET_MAX_PROTO, TLS1_3, NULL) == 1);
+  if (ok) return ctx;
   e->SSL_CTX_free(ctx);
   return NULL;
 }
@@ -261,8 +274,17 @@ struct bc_tls_ctx *bc_tls_server_new(const uint8_t *chain, size_t chain_len, con
   EVP_PKEY *pkey = key_in == NULL ? NULL : e->PEM_read_bio_PrivateKey(key_in, NULL, refuse_password, NULL);
   int count = 0, ok = ssl_ctx != NULL && chain_in != NULL && pkey != NULL;
   for (X509 *cert; ok && (cert = e->PEM_read_bio_X509(chain_in, NULL, refuse_password, NULL)) != NULL; count++) {
-    ok = count == 0 ? e->SSL_CTX_use_certificate(ssl_ctx, cert) == 1 : e->SSL_CTX_ctrl(ssl_ctx, CTRL_CHAIN_CERT, 1, cert) == 1;
-    e->X509_free(cert);
+    if (count == 0) {
+      ok = e->SSL_CTX_use_certificate(ssl_ctx, cert) == 1;
+      e->X509_free(cert);
+    } else if (e->is_boringssl) {
+      /* SSL_CTX_add_extra_chain_cert takes ownership on success. */
+      ok = e->SSL_CTX_add_extra_chain_cert(ssl_ctx, cert) == 1;
+      if (!ok) e->X509_free(cert);
+    } else {
+      ok = e->SSL_CTX_ctrl(ssl_ctx, CTRL_CHAIN_CERT, 1, cert) == 1;
+      e->X509_free(cert);
+    }
   }
   ok = ok && count > 0 && e->SSL_CTX_use_PrivateKey(ssl_ctx, pkey) == 1 && e->SSL_CTX_check_private_key(ssl_ctx) == 1;
   e->EVP_PKEY_free(pkey);
@@ -333,7 +355,9 @@ struct bc_tls_conn *bc_tls_connection_new(struct bc_tls_ctx *ctx, const uint8_t 
     e->SSL_set_accept_state(ssl);
   } else {
     e->SSL_set_connect_state(ssl);
-    if (e->SSL_set1_host(ssl, host) != 1 || e->SSL_ctrl(ssl, CTRL_SET_HOSTNAME, 0, host) != 1) {
+    int sni_ok = e->is_boringssl ? e->SSL_set_tlsext_host_name(ssl, host) == 1
+                                 : e->SSL_ctrl(ssl, CTRL_SET_HOSTNAME, 0, host) == 1;
+    if (e->SSL_set1_host(ssl, host) != 1 || !sni_ok) {
       e->SSL_free(ssl);
       return NULL;
     }
@@ -500,7 +524,7 @@ int bc_tls_shutdown(struct bc_tls_conn *conn) {
  * Self-signed Ed25519 X.509 certificate generation (BoringSSL / OpenSSL)
  * ------------------------------------------------------------------------- */
 static int add_extension(const struct bc_evp_api *e, X509 *cert, int nid, const char *value) {
-  X509_EXTENSION *extension = e->X509V3_EXT_conf_nid(NULL, NULL, nid, value);
+  X509_EXTENSION *extension = e->X509V3_EXT_nconf_nid(NULL, NULL, nid, value);
   int ok = extension != NULL && e->X509_add_ext(cert, extension, -1) == 1;
   e->X509_EXTENSION_free(extension);
   return ok;
@@ -517,7 +541,7 @@ static int fill_certificate(const struct bc_evp_api *e, X509 *cert, EVP_PKEY *pk
   return e->X509_set_version(cert, 2) == 1 && e->ASN1_INTEGER_set_uint64(e->X509_get_serialNumber(cert), serial) == 1 &&
          e->X509_gmtime_adj(e->X509_getm_notBefore(cert), -3600) != NULL &&
          e->X509_gmtime_adj(e->X509_getm_notAfter(cert), (long)days * 86400) != NULL && e->X509_set_pubkey(cert, pkey) == 1 &&
-         e->X509_NAME_add_entry_by_txt(subject, "CN", MBSTRING_UTF8, (const unsigned char *)"blood-crypto", -1, -1, 0) == 1 &&
+         e->X509_NAME_add_entry_by_txt(subject, "CN", MBSTRING_UTF8, (const unsigned char *)"blood-crypto", 12, -1, 0) == 1 &&
          e->X509_set_issuer_name(cert, subject) == 1 && add_extension(e, cert, NID_BASIC_CONSTRAINTS, "critical,CA:TRUE") &&
          add_extension(e, cert, NID_SUBJECT_ALT_NAME, alternative) && e->X509_sign(cert, pkey, NULL) > 0;
 }
@@ -538,7 +562,7 @@ int bc_tls_self_signed(const uint8_t *seed, size_t seed_len, const uint8_t *name
   if (seed_len != 32 || days == 0 || days > 3650 || !copy_name(name, name_len, host)) return BC_ERR_INVALID;
 
   e->ERR_clear_error();
-  EVP_PKEY *pkey = e->EVP_PKEY_new_raw_private_key(PKEY_ED25519, NULL, seed, seed_len);
+  EVP_PKEY *pkey = e->EVP_PKEY_new_raw_private_key(bc_nid_ed25519(e), NULL, seed, seed_len);
   X509 *cert = e->X509_new();
   BIO *cert_bio = e->BIO_new(e->BIO_s_mem()), *key_bio = e->BIO_new(e->BIO_s_mem());
   int ok = pkey != NULL && cert != NULL && cert_bio != NULL && key_bio != NULL && fill_certificate(e, cert, pkey, host, days) &&

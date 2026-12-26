@@ -77,8 +77,16 @@ static const char *const openssl_ssl_names[] = {"libssl-3-x64.dll", "libssl-4-x6
 #else
 static const char *const sodium_names[] = {"libsodium.so.26", "libsodium.so.23", "libsodium.so"};
 static const char *const rustls_names[] = {"librustls.so", "librustls.so.0"};
-static const char *const boring_crypto_names[] = {"libboringcrypto.so"};
-static const char *const boring_ssl_names[] = {"libboringssl.so"};
+static const char *const boring_crypto_names[] = {
+    "libboringcrypto.so",
+    "/usr/lib/x86_64-linux-gnu/android/libcrypto.so.0",
+    "/usr/lib/aarch64-linux-gnu/android/libcrypto.so.0",
+};
+static const char *const boring_ssl_names[] = {
+    "libboringssl.so",
+    "/usr/lib/x86_64-linux-gnu/android/libssl.so.0",
+    "/usr/lib/aarch64-linux-gnu/android/libssl.so.0",
+};
 static const char *const openssl_crypto_names[] = {"libcrypto.so.3", "libcrypto.so.4"};
 static const char *const openssl_ssl_names[] = {"libssl.so.3", "libssl.so.4"};
 #endif
@@ -231,6 +239,7 @@ static void load_boringssl(void) {
   BC_BORINGSSL_EXTRA_FUNCTIONS(FROM_CRYPTO)
 #undef FROM_CRYPTO
 
+  (void)resolve(crypto, "CRYPTO_hchacha20", &boringssl_api.CRYPTO_hchacha20);
   boringssl_ready = 1;
 
   void *ssl = open_first(boring_ssl_names, COUNT(boring_ssl_names));
@@ -239,6 +248,7 @@ static void load_boringssl(void) {
 #define FROM_SSL(result, name, params) \
   if (!resolve(ssl, #name, &boringssl_api.name)) return;
   BC_COMMON_SSL_FUNCTIONS(FROM_SSL)
+  BC_BORINGSSL_SSL_FUNCTIONS(FROM_SSL)
 #undef FROM_SSL
   boringssl_api.has_ssl = 1;
 }
@@ -263,6 +273,7 @@ static void load_openssl(void) {
 #define FROM_SSL(result, name, params) \
   if (!resolve(ssl, #name, &openssl_api.name)) return;
   BC_COMMON_SSL_FUNCTIONS(FROM_SSL)
+  BC_OPENSSL_SSL_FUNCTIONS(FROM_SSL)
 #undef FROM_SSL
   openssl_api.has_ssl = 1;
 

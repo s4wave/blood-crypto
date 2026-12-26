@@ -54,12 +54,25 @@ static int bn_rand_range_any(const struct bc_evp_api *e, BIGNUM *r, const BIGNUM
   return (!e->is_boringssl && e->BN_priv_rand_range != NULL) ? e->BN_priv_rand_range(r, range) : e->BN_rand_range(r, range);
 }
 
+static BIGNUM *lebin2bn(const struct bc_evp_api *e, const uint8_t *in, BIGNUM *out) {
+  uint8_t be[FIELD_SIZE];
+  for (int i = 0; i < FIELD_SIZE; i++) be[i] = in[FIELD_SIZE - 1 - i];
+  return e->BN_bin2bn(be, FIELD_SIZE, out);
+}
+
 static int read_scalar_bn(const struct bc_evp_api *e, const uint8_t *in, const BIGNUM *order, BIGNUM *out) {
-  return e->BN_lebin2bn(in, FIELD_SIZE, out) != NULL && e->BN_cmp(out, order) < 0;
+  return lebin2bn(e, in, out) != NULL && e->BN_cmp(out, order) < 0;
 }
 
 static int write_scalar_bn(const struct bc_evp_api *e, const BIGNUM *in, uint8_t *out) {
-  return e->BN_bn2lebinpad(in, out, FIELD_SIZE) == FIELD_SIZE;
+  int bits = e->BN_num_bits(in);
+  if (bits < 0) return 0;
+  size_t n = ((size_t)bits + 7u) / 8u;
+  if (n > FIELD_SIZE) return 0;
+  uint8_t be[FIELD_SIZE] = {0};
+  e->BN_bn2bin(in, be + (FIELD_SIZE - n));
+  for (int i = 0; i < FIELD_SIZE; i++) out[i] = be[FIELD_SIZE - 1 - i];
+  return 1;
 }
 
 int bc_scalar_random(uint8_t *out, size_t out_len) {
@@ -74,7 +87,7 @@ int bc_scalar_random(uint8_t *out, size_t out_len) {
 
   const struct bc_evp_api *e = bc_evp_any();
   if (e == NULL) return BC_ERR_UNAVAILABLE;
-  BIGNUM *order = e->BN_lebin2bn(order_bytes, FIELD_SIZE, NULL);
+  BIGNUM *order = lebin2bn(e, order_bytes, NULL);
   BIGNUM *scalar = bn_new_any(e);
   int ok = order != NULL && scalar != NULL;
   do {
@@ -134,14 +147,14 @@ int bc_shamir_split(const uint8_t *secret, size_t secret_len, uint32_t threshold
   e->BN_CTX_start(ctx);
   BIGNUM *order = e->BN_CTX_get(ctx), *coefficient = e->BN_CTX_get(ctx), *id = e->BN_CTX_get(ctx);
   BIGNUM *value = e->BN_CTX_get(ctx);
-  int ok = value != NULL && e->BN_lebin2bn(order_bytes, FIELD_SIZE, order) != NULL;
+  int ok = value != NULL && lebin2bn(e, order_bytes, order) != NULL;
   memset(values, 0, values_len);
 
   for (uint64_t degree = (uint64_t)threshold + 1; ok && degree-- > 0;) {
     ok = degree == 0 ? read_scalar_bn(e, secret, order, coefficient) : bn_rand_range_any(e, coefficient, order) == 1;
     for (size_t i = 0; ok && i < count; i++) {
       uint8_t *slot = values + i * FIELD_SIZE;
-      ok = e->BN_set_word(id, (unsigned long)(i + 1)) == 1 && e->BN_lebin2bn(slot, FIELD_SIZE, value) != NULL &&
+      ok = e->BN_set_word(id, (unsigned long)(i + 1)) == 1 && lebin2bn(e, slot, value) != NULL &&
            e->BN_mod_mul(value, value, id, order, ctx) == 1 && e->BN_mod_add(value, value, coefficient, order, ctx) == 1 &&
            write_scalar_bn(e, value, slot);
     }
@@ -223,7 +236,7 @@ int bc_shamir_recover(const uint8_t *ids, size_t ids_len, const uint8_t *values,
   e->BN_CTX_start(ctx);
   BIGNUM *order = e->BN_CTX_get(ctx), *sum = e->BN_CTX_get(ctx), *own = e->BN_CTX_get(ctx), *other = e->BN_CTX_get(ctx);
   BIGNUM *top = e->BN_CTX_get(ctx), *bottom = e->BN_CTX_get(ctx), *term = e->BN_CTX_get(ctx);
-  int ok = term != NULL && e->BN_lebin2bn(order_bytes, FIELD_SIZE, order) != NULL && e->BN_set_word(sum, 0) == 1;
+  int ok = term != NULL && lebin2bn(e, order_bytes, order) != NULL && e->BN_set_word(sum, 0) == 1;
 
   for (size_t i = 0; ok && i < count; i++) {
     ok = read_scalar_bn(e, ids + i * FIELD_SIZE, order, own) && !e->BN_is_zero(own) &&
@@ -264,8 +277,8 @@ int bc_ed25519_to_x25519_bn(const struct bc_evp_api *e, const uint8_t *key, size
   e->BN_CTX_start(ctx);
   BIGNUM *p = e->BN_CTX_get(ctx), *y = e->BN_CTX_get(ctx), *one = e->BN_CTX_get(ctx), *y2 = e->BN_CTX_get(ctx);
   BIGNUM *top = e->BN_CTX_get(ctx), *bottom = e->BN_CTX_get(ctx), *d = e->BN_CTX_get(ctx), *half = e->BN_CTX_get(ctx);
-  int ok = half != NULL && e->BN_lebin2bn(prime_bytes, FIELD_SIZE, p) != NULL && e->BN_set_word(one, 1) == 1 &&
-           e->BN_lebin2bn(bytes, FIELD_SIZE, y) != NULL && e->BN_nnmod(y, y, p, ctx) == 1;
+  int ok = half != NULL && lebin2bn(e, prime_bytes, p) != NULL && e->BN_set_word(one, 1) == 1 &&
+           lebin2bn(e, bytes, y) != NULL && e->BN_nnmod(y, y, p, ctx) == 1;
 
   ok = ok && e->BN_set_word(d, 121666) == 1 && e->BN_mod_inverse(d, d, p, ctx) != NULL && e->BN_set_word(half, 121665) == 1 &&
        e->BN_mod_mul(d, d, half, p, ctx) == 1 && e->BN_mod_sub(d, p, d, p, ctx) == 1 &&

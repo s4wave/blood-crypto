@@ -423,7 +423,7 @@ int bc_ed25519_public(const uint8_t *seed, size_t seed_len, uint8_t *out, size_t
   }
   const struct bc_evp_api *e = bc_evp_any();
   if (e == NULL) return BC_ERR_UNAVAILABLE;
-  return evp_public_from_private(e, PKEY_ED25519, seed, seed_len, out, out_len);
+  return evp_public_from_private(e, bc_nid_ed25519(e), seed, seed_len, out, out_len);
 }
 
 int bc_ed25519_sign(const uint8_t *seed, size_t seed_len, const uint8_t *msg, size_t msg_len, uint8_t *out, size_t out_len) {
@@ -445,7 +445,7 @@ int bc_ed25519_sign(const uint8_t *seed, size_t seed_len, const uint8_t *msg, si
   const struct bc_evp_api *e = bc_evp_any();
   if (e == NULL) return BC_ERR_UNAVAILABLE;
   e->ERR_clear_error();
-  EVP_PKEY *pkey = e->EVP_PKEY_new_raw_private_key(PKEY_ED25519, NULL, seed, seed_len);
+  EVP_PKEY *pkey = e->EVP_PKEY_new_raw_private_key(bc_nid_ed25519(e), NULL, seed, seed_len);
   EVP_MD_CTX *ctx = e->EVP_MD_CTX_new();
   size_t written = out_len;
   int ok = pkey != NULL && ctx != NULL && e->EVP_DigestSignInit(ctx, NULL, NULL, NULL, pkey) == 1 &&
@@ -468,7 +468,7 @@ int bc_ed25519_verify(const uint8_t *key, size_t key_len, const uint8_t *msg, si
   const struct bc_evp_api *e = bc_evp_any();
   if (e == NULL) return BC_ERR_UNAVAILABLE;
   e->ERR_clear_error();
-  EVP_PKEY *pkey = e->EVP_PKEY_new_raw_public_key(PKEY_ED25519, NULL, key, key_len);
+  EVP_PKEY *pkey = e->EVP_PKEY_new_raw_public_key(bc_nid_ed25519(e), NULL, key, key_len);
   EVP_MD_CTX *ctx = e->EVP_MD_CTX_new();
   int ok = pkey != NULL && ctx != NULL && e->EVP_DigestVerifyInit(ctx, NULL, NULL, NULL, pkey) == 1 &&
            e->EVP_DigestVerify(ctx, sig, sig_len, m, msg_len) == 1;
@@ -501,7 +501,7 @@ int bc_x25519_public(const uint8_t *key, size_t key_len, uint8_t *out, size_t ou
   }
   const struct bc_evp_api *e = bc_evp_any();
   if (e == NULL) return BC_ERR_UNAVAILABLE;
-  return evp_public_from_private(e, PKEY_X25519, key, key_len, out, out_len);
+  return evp_public_from_private(e, bc_nid_x25519(e), key, key_len, out, out_len);
 }
 
 int bc_x25519_shared(const uint8_t *key, size_t key_len, const uint8_t *peer, size_t peer_len, uint8_t *out, size_t out_len) {
@@ -517,8 +517,8 @@ int bc_x25519_shared(const uint8_t *key, size_t key_len, const uint8_t *peer, si
   const struct bc_evp_api *e = bc_evp_any();
   if (e == NULL) return BC_ERR_UNAVAILABLE;
   e->ERR_clear_error();
-  EVP_PKEY *own = e->EVP_PKEY_new_raw_private_key(PKEY_X25519, NULL, key, key_len);
-  EVP_PKEY *other = e->EVP_PKEY_new_raw_public_key(PKEY_X25519, NULL, peer, peer_len);
+  EVP_PKEY *own = e->EVP_PKEY_new_raw_private_key(bc_nid_x25519(e), NULL, key, key_len);
+  EVP_PKEY *other = e->EVP_PKEY_new_raw_public_key(bc_nid_x25519(e), NULL, peer, peer_len);
   EVP_PKEY_CTX *ctx = own != NULL && other != NULL ? e->EVP_PKEY_CTX_new(own, NULL) : NULL;
   size_t written = out_len;
   int ok = ctx != NULL && e->EVP_PKEY_derive_init(ctx) == 1 && e->EVP_PKEY_derive_set_peer(ctx, other) == 1 &&
@@ -555,12 +555,14 @@ int bc_hchacha20(const uint8_t *key, size_t key_len, const uint8_t *nonce, size_
     return s->crypto_core_hchacha20(out, nonce, key, NULL) == 0 ? BC_OK : BC_ERR_FAILED;
   }
 
-  const struct bc_evp_api *e = bc_evp_any();
-  if (e == NULL) return BC_ERR_UNAVAILABLE;
-  if (e->is_boringssl) {
-    e->CRYPTO_hchacha20(out, key, nonce);
+  const struct bc_evp_api *b = bc_boringssl();
+  if (b != NULL && b->CRYPTO_hchacha20 != NULL) {
+    b->CRYPTO_hchacha20(out, key, nonce);
     return BC_OK;
   }
+
+  const struct bc_evp_api *e = bc_openssl();
+  if (e == NULL) return BC_ERR_UNAVAILABLE;
 
   static const uint32_t sigma[4] = {0x61707865, 0x3320646e, 0x79622d32, 0x6b206574};
   static const uint8_t zeros[64];
