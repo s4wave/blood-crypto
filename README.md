@@ -10,10 +10,10 @@
 
 --------
 
-**blood-crypto** provides audited cryptographic primitives, TLS 1.3, and QUIC
-for [Blood] packages. Because Blood's native standard library cryptography is
-not yet audited, `blood-crypto` delegates every cryptographic operation to
-established C/Rust implementations loaded dynamically at run time.
+**blood-crypto** provides audited cryptographic primitives, TLS 1.3, DTLS 1.2,
+and QUIC for [Blood] packages. Because Blood's native standard library
+cryptography is not yet audited, `blood-crypto` delegates every cryptographic
+operation to established C/Rust implementations loaded dynamically at run time.
 
 Backends are probed once per process and dispatched per capability in strict
 priority order:
@@ -26,8 +26,9 @@ priority order:
 2. **rustls** (`rustls-ffi`) — memory-buffered TLS 1.3
 3. **BoringSSL** — fallback for all primitives, SHA-1, HMAC-SHA1, AES-128-CTR,
    AES-128-GCM, AES-256-ECB, X.509 certificate generation, and TLS 1.3
-4. **OpenSSL 3 / 4** — fallback for all primitives, TLS 1.3, and OpenSSL 3.5+
-   memory-buffered QUIC over mutual TLS 1.3
+4. **OpenSSL 3 / 4** — fallback for all primitives, TLS 1.3, memory-buffered
+   DTLS 1.2 with ECDSA P-256 certificates, and OpenSSL 3.5+ memory-buffered QUIC
+   over mutual TLS 1.3
 5. **Web Crypto API (`wasm32-unknown-unknown`)** — browser and Node WebAssembly
    backend via JSPI (`crypto.getRandomValues` and `crypto.subtle` for digests,
    HMAC, HKDF, Ed25519, X25519, and AES-256-GCM) alongside in-WASM BLAKE3 1.8.9
@@ -43,7 +44,7 @@ Features:
   `OpenSSL` automatically per capability depending on what is installed
 - **Zero Build-Time Dependencies**: Loads shared libraries dynamically via
   `dlopen` / `LoadLibraryA` without vendor headers or link flags
-- **Memory-Buffered TLS 1.3 & QUIC**: No socket I/O inside the FFI layer;
+- **Memory-Buffered TLS 1.3, DTLS 1.2 & QUIC**: No socket I/O inside the FFI layer;
   callers feed and drain encrypted bytes or datagrams cleanly
 - **SRTP and STUN Primitives**: AES-128-CM (RFC 3711), AEAD-AES-128-GCM and
   AEAD-AES-256-GCM (RFC 7714), and HMAC-SHA1, tested against the RFC vectors
@@ -82,6 +83,33 @@ pub fn main() -> i32 {
         0
     }
 }
+```
+
+### DTLS-SRTP
+
+A `DtlsConfig` holds one certificate and the SRTP profiles you offer. Move the
+datagrams yourself with `feed` and `drain`, and call `tick` when `timeout`
+expires so that lost flights are sent again:
+
+```blood
+let cert = blood_crypto.ecdsa_self_signed(30)?
+let config = blood_crypto.DtlsConfig.new(cert.certificate_pem, cert.key_pem, [.AeadAes128Gcm, .Aes128CmHmacSha1_80])?
+defer blood_crypto.DtlsConfig.free(move config)
+let conn = config.connect(1200)?
+defer blood_crypto.DtlsConnection.free(move conn)
+
+// Repeat with each datagram from the peer until handshake returns Ready.
+let step = conn.handshake()?
+loop {
+    let .Some(datagram) = conn.drain()? else { break }
+    send(datagram)
+}
+
+// The handshake accepts any certificate, so check the signaled fingerprint first.
+if conn.peer_fingerprint()? != expected { fail .Refused }
+let .Some(profile) = conn.srtp_profile() else { fail .Refused }
+let length = 2 * (profile.key_length() + profile.salt_length())
+let keys = conn.export_keying_material(blood_crypto.SRTP_EXPORT_LABEL, length)?
 ```
 
 ## Running from source
@@ -163,7 +191,8 @@ toolchain with `-std=c11 -O2 -Wall -Wextra`:
 - `native/load.c` — one-time thread-safe backend discovery (`bc_available_backends`, `bc_backend_for`)
 - `native/crypto.c` — random bytes, cleansing, constant-time compare, digests, HMAC, HKDF, scrypt, Ed25519, X25519, AEAD, HChaCha20, AES-128-CTR, AES-256 block
 - `native/field.c` — Ristretto255 scalar field arithmetic, Shamir secret sharing, and BIGNUM Ed25519-to-X25519 fallback
-- `native/tls.c` — memory-buffered TLS 1.3 (`rustls` -> `BoringSSL` -> `OpenSSL`) and Ed25519 self-signed X.509 generation
+- `native/tls.c` — memory-buffered TLS 1.3 (`rustls` -> `BoringSSL` -> `OpenSSL`) and Ed25519 and ECDSA P-256 self-signed X.509 generation
+- `native/dtls.c` — memory-buffered DTLS 1.2 with `use_srtp` and keying material export (`OpenSSL 3 / 4`)
 - `native/quic.c` — memory-buffered mutual TLS 1.3 QUIC (`OpenSSL 3.5+`)
 - `wasm/webcrypto.c` — `wasm32` C shim with in-WASM BLAKE3/cleanse/constant-time compare and `"blood_crypto"` host imports
 - `wasm/webcrypto.mjs` — zero-dependency ES module bridging `"blood_crypto"` imports to Web Crypto via JSPI
@@ -172,7 +201,7 @@ toolchain with `-std=c11 -O2 -Wall -Wextra`:
 
 The Blood layer isolates all `extern service` calls in `native.blood` and
 exposes typed modules (`digest.blood`, `keys.blood`, `aead.blood`,
-`field.blood`, `tls.blood`, `quic.blood`).
+`field.blood`, `tls/`, `dtls/`, `quic/`).
 
 ## License
 

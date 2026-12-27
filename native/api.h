@@ -75,7 +75,8 @@ enum {
   BC_CAP_QUIC = 16,
   BC_CAP_HMAC_SHA1 = 17,
   BC_CAP_AES128_CTR = 18,
-  BC_CAP_AES128_GCM = 19
+  BC_CAP_AES128_GCM = 19,
+  BC_CAP_DTLS = 20
 };
 
 /* AEAD algorithm identifiers. Keep in sync with aead.blood. */
@@ -258,6 +259,10 @@ typedef struct X509_extension_st X509_EXTENSION;
 typedef struct X509_name_st X509_NAME;
 typedef struct x509_st X509;
 typedef struct x509_store_st X509_STORE;
+typedef struct {
+  const char *name;
+  unsigned long id;
+} SRTP_PROTECTION_PROFILE;
 typedef int bc_password_cb(char *, int, int, void *);
 typedef int bc_verify_cb(void *, void *);
 typedef int bc_alpn_cb(SSL *, const unsigned char **, unsigned char *, const unsigned char *, unsigned int, void *);
@@ -429,7 +434,9 @@ typedef struct {
 /* OpenSSL 3/4-specific SSL functions. */
 #define BC_OPENSSL_SSL_FUNCTIONS(X)                                                                  \
   X(long, SSL_CTX_ctrl, (SSL_CTX *, int, long, void *))                                              \
-  X(long, SSL_ctrl, (SSL *, int, long, void *))
+  X(long, SSL_ctrl, (SSL *, int, long, void *))                                                      \
+  X(void, SSL_CTX_set_cert_verify_callback, (SSL_CTX *, bc_verify_cb *, void *))                     \
+  X(X509 *, SSL_get0_peer_certificate, (const SSL *))
 
 /* OpenSSL 3/4-specific functions. */
 #define BC_OPENSSL_EXTRA_FUNCTIONS(X)                                                                \
@@ -445,7 +452,30 @@ typedef struct {
   X(int, EVP_PKEY_CTX_add1_hkdf_info, (EVP_PKEY_CTX *, const unsigned char *, int))                  \
   X(const EVP_CIPHER *, EVP_aes_128_gcm, (void))                                                     \
   X(const EVP_CIPHER *, EVP_chacha20, (void))                                                        \
-  X(const EVP_CIPHER *, EVP_chacha20_poly1305, (void))
+  X(const EVP_CIPHER *, EVP_chacha20_poly1305, (void))                                               \
+  X(EVP_PKEY *, EVP_PKEY_Q_keygen, (void *, const char *, const char *, ...))                        \
+  X(int, i2d_X509, (const X509 *, unsigned char **))                                                 \
+  X(BIO_METHOD *, BIO_meth_new, (int, const char *))                                                 \
+  X(void, BIO_meth_free, (BIO_METHOD *))                                                             \
+  X(int, BIO_meth_set_read, (BIO_METHOD *, int (*)(BIO *, char *, int)))                             \
+  X(int, BIO_meth_set_write, (BIO_METHOD *, int (*)(BIO *, const char *, int)))                      \
+  X(int, BIO_meth_set_ctrl, (BIO_METHOD *, long (*)(BIO *, int, long, void *)))                      \
+  X(void, BIO_set_data, (BIO *, void *))                                                             \
+  X(void *, BIO_get_data, (BIO *))                                                                   \
+  X(void, BIO_set_init, (BIO *, int))                                                                \
+  X(void, BIO_set_flags, (BIO *, int))                                                               \
+  X(void, BIO_clear_flags, (BIO *, int))
+
+/* OpenSSL 3/4 DTLS 1.2 functions. */
+#define BC_DTLS_SSL_FUNCTIONS(X)                                                                     \
+  X(const SSL_METHOD *, DTLS_method, (void))                                                         \
+  X(size_t, DTLS_get_data_mtu, (const SSL *))                                                        \
+  X(uint64_t, SSL_CTX_set_options, (SSL_CTX *, uint64_t))                                            \
+  X(int, SSL_CTX_set_cipher_list, (SSL_CTX *, const char *))                                         \
+  X(int, SSL_CTX_set_tlsext_use_srtp, (SSL_CTX *, const char *))                                     \
+  X(SRTP_PROTECTION_PROFILE *, SSL_get_selected_srtp_profile, (SSL *))                               \
+  X(int, SSL_export_keying_material, (SSL *, unsigned char *, size_t, const char *, size_t, const unsigned char *, size_t, int)) \
+  X(int, SSL_is_init_finished, (const SSL *))
 
 /* OpenSSL 3.5+ QUIC functions. */
 #define BC_QUIC_CRYPTO_FUNCTIONS(X)                                                                  \
@@ -473,7 +503,6 @@ typedef struct {
 #define BC_QUIC_SSL_FUNCTIONS(X)                                                                     \
   X(const SSL_METHOD *, OSSL_QUIC_server_method, (void))                                             \
   X(int, SSL_CTX_set_num_tickets, (SSL_CTX *, size_t))                                               \
-  X(void, SSL_CTX_set_cert_verify_callback, (SSL_CTX *, bc_verify_cb *, void *))                     \
   X(void, SSL_CTX_set_alpn_select_cb, (SSL_CTX *, bc_alpn_cb *, void *))                             \
   X(int, SSL_set_alpn_protos, (SSL *, const unsigned char *, unsigned int))                          \
   X(SSL *, SSL_new_listener, (SSL_CTX *, uint64_t))                                                  \
@@ -485,7 +514,6 @@ typedef struct {
   X(int, SSL_set_value_uint, (SSL *, uint32_t, uint32_t, uint64_t))                                  \
   X(int, SSL_handle_events, (SSL *))                                                                 \
   X(int, SSL_get_event_timeout, (SSL *, struct timeval *, int *))                                    \
-  X(X509 *, SSL_get0_peer_certificate, (const SSL *))                                                \
   X(int, SSL_get_conn_close_info, (SSL *, SSL_CONN_CLOSE_INFO *, size_t))                            \
   X(int, SSL_shutdown_ex, (SSL *, uint64_t, const SSL_SHUTDOWN_EX_ARGS *, size_t))                   \
   X(int, SSL_set_default_stream_mode, (SSL *, uint32_t))                                             \
@@ -501,6 +529,7 @@ typedef struct {
 struct bc_evp_api {
   int is_boringssl;
   int has_ssl;
+  int has_dtls;
   int has_quic;
 #define BC_FIELD(result, name, params) result(*name) params;
   BC_COMMON_CRYPTO_FUNCTIONS(BC_FIELD)
@@ -509,6 +538,7 @@ struct bc_evp_api {
   BC_BORINGSSL_SSL_FUNCTIONS(BC_FIELD)
   BC_OPENSSL_EXTRA_FUNCTIONS(BC_FIELD)
   BC_OPENSSL_SSL_FUNCTIONS(BC_FIELD)
+  BC_DTLS_SSL_FUNCTIONS(BC_FIELD)
   BC_QUIC_CRYPTO_FUNCTIONS(BC_FIELD)
   BC_QUIC_SSL_FUNCTIONS(BC_FIELD)
   void (*CRYPTO_hchacha20)(uint8_t *, const uint8_t *, const uint8_t *);
@@ -520,6 +550,7 @@ const struct bc_sodium_api *bc_sodium(void);
 const struct bc_rustls_api *bc_rustls(void);
 const struct bc_evp_api *bc_boringssl(void);
 const struct bc_evp_api *bc_openssl(void);
+const struct bc_evp_api *bc_openssl_dtls(void);
 const struct bc_evp_api *bc_openssl_quic(void);
 
 /* Returns BoringSSL if available, else OpenSSL, else NULL. */
@@ -534,6 +565,9 @@ static inline int bc_nid_x25519(const struct bc_evp_api *e) { return e->is_borin
 
 /* Non-elided memory zeroing that always works, even with no backend loaded. */
 void bc_volatile_zero(uint8_t *data, size_t len);
+
+/* PEM password callback that refuses encrypted keys, so OpenSSL never prompts on a terminal. */
+int bc_refuse_password(char *buffer, int size, int writing, void *data);
 
 /* Internal fallback for Ed25519->X25519 over BIGNUM (defined in field.c). */
 int bc_ed25519_to_x25519_bn(const struct bc_evp_api *e, const uint8_t *key, size_t key_len, uint8_t *out,

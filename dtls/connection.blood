@@ -1,0 +1,103 @@
+namespace blood_crypto
+
+/// DtlsConnection is a memory-buffered DTLS 1.2 client or server connection.
+/// It accepts any peer certificate, so compare peer_fingerprint with the signaled fingerprint
+/// after the handshake and before you read, write or export keys.
+pub linear struct DtlsConnection {
+    /// handle is the native DTLS connection pointer.
+    priv handle: std.ffi.MutPtr<u8>
+}
+
+/// handshake advances the DTLS handshake. Call it once to start and again after each feed until it returns Ready.
+pub fn DtlsConnection.handshake(mut conn: DtlsConnection) -> TlsStep needs { Native } fails { CryptoError } {
+    tls_step(Native.dtls_handshake(conn.handle))?
+}
+
+/// version returns the negotiated protocol version code (0xfefd for DTLS 1.2).
+pub fn DtlsConnection.version(conn: DtlsConnection) -> i32 needs { Native } { Native.dtls_version(conn.handle) }
+
+/// feed queues one datagram received from the peer.
+/// Like a socket buffer, it drops the datagram when 1 MiB is already waiting.
+pub fn DtlsConnection.feed(mut conn: DtlsConnection, datagram: [u8]) needs { Native } fails { CryptoError } {
+    check(Native.dtls_feed(conn.handle, datagram))?
+}
+
+/// drain removes and returns the next datagram to send to the peer, or None when none is queued.
+/// Drain after every handshake, read, write, tick and shutdown, because each can queue datagrams.
+pub fn DtlsConnection.drain(mut conn: DtlsConnection) -> Option<Vec<u8>> needs { Native } fails { CryptoError } {
+    let pending = Native.dtls_pending(conn.handle)
+    if pending == 0 { return .None }
+    let out: Vec<u8> = Vec.filled(pending, 0u8)
+    check(Native.dtls_drain(conn.handle, mut out[..]))?
+    .Some(out)
+}
+
+/// timeout returns microseconds until tick should next run, or u64.MAX when no flight awaits a reply.
+pub fn DtlsConnection.timeout(conn: DtlsConnection) -> u64 needs { Native } { Native.dtls_timeout(conn.handle) }
+
+/// tick retransmits the last handshake flight if its timer has expired.
+/// It fails once the peer has left too many retransmissions unanswered.
+pub fn DtlsConnection.tick(mut conn: DtlsConnection) needs { Native } fails { CryptoError } {
+    check(Native.dtls_tick(conn.handle))?
+}
+
+/// max_write returns the largest message that write accepts, or 0 before the handshake finishes.
+pub fn DtlsConnection.max_write(conn: DtlsConnection) -> u64 needs { Native } { Native.dtls_max_write(conn.handle) }
+
+/// write encrypts one message of 1 to max_write bytes into one datagram.
+/// It returns WantInput and sends nothing before the handshake finishes.
+pub fn DtlsConnection.write(mut conn: DtlsConnection, message: [u8]) -> TlsStep needs { Native } fails { CryptoError } {
+    tls_step(Native.dtls_write(conn.handle, message))?
+}
+
+/// read decrypts up to max_bytes of the next message. A longer message continues in the next read.
+/// Keep calling read after the handshake, because it also answers a peer that lost the final flight.
+pub fn DtlsConnection.read(mut conn: DtlsConnection, max_bytes: u64) -> (TlsStep, Vec<u8>) needs { Native } fails { CryptoError } {
+    // Allocate the destination buffer and read into it.
+    let out: Vec<u8> = Vec.filled(max_bytes, 0u8)
+    let read = std.ffi.CSize.from_u64(0)
+    let step = tls_step(Native.dtls_read(conn.handle, mut out[..], mut read))?
+    let count = read.to_u64()
+
+    // Shrink the vector to the exact number of decrypted bytes.
+    if count == 0 { return (step, []) }
+    (step, out[..count].to_vec())
+}
+
+/// srtp_profile returns the SRTP profile both peers agreed on, or None without one or before the handshake finishes.
+pub fn DtlsConnection.srtp_profile(conn: DtlsConnection) -> Option<SrtpProfile> needs { Native } {
+    SrtpProfile.from_id(Native.dtls_srtp_profile(conn.handle).to_u16())
+}
+
+/// export_keying_material derives length bytes that both peers share for label, as RFC 5705 defines without a context.
+/// For SRTP, use SRTP_EXPORT_LABEL and twice the sum of the profile's key and salt lengths.
+/// The bytes hold the client key, server key, client salt and server salt in that order.
+pub fn DtlsConnection.export_keying_material(conn: DtlsConnection, label: str, length: u64) -> Vec<u8> needs { Native } fails { CryptoError } {
+    let out: Vec<u8> = Vec.filled(length, 0u8)
+    check(Native.dtls_export(conn.handle, std.bytes.of_str(label), mut out[..]))?
+    out
+}
+
+/// peer_certificate returns the peer's DER certificate once the handshake finishes.
+pub fn DtlsConnection.peer_certificate(conn: DtlsConnection) -> Vec<u8> needs { Native } fails { CryptoError } {
+    let der: Vec<u8> = Vec.filled(MAX_DER_LENGTH, 0u8)
+    let length = std.ffi.CSize.from_u64(0)
+    check(Native.dtls_peer_certificate(conn.handle, mut der[..], mut length))?
+    der[..length.to_u64()].to_vec()
+}
+
+/// peer_fingerprint returns the 32-byte SHA-256 fingerprint of the peer's certificate once the handshake finishes.
+pub fn DtlsConnection.peer_fingerprint(conn: DtlsConnection) -> Vec<u8> needs { Native } fails { CryptoError } {
+    sha256(conn.peer_certificate()?)?
+}
+
+/// shutdown queues a DTLS close_notify alert.
+pub fn DtlsConnection.shutdown(mut conn: DtlsConnection) needs { Native } fails { CryptoError } {
+    check(Native.dtls_shutdown(conn.handle))?
+}
+
+/// free releases the DTLS connection.
+pub fn DtlsConnection.free(move conn: DtlsConnection) needs { Native } {
+    let DtlsConnection { handle } = move conn
+    Native.dtls_free(handle)
+}

@@ -254,6 +254,14 @@ static void load_boringssl(void) {
   boringssl_api.has_ssl = 1;
 }
 
+static int load_dtls(void *ssl) {
+#define FROM_SSL(result, name, params) \
+  if (!resolve(ssl, #name, &openssl_api.name)) return 0;
+  BC_DTLS_SSL_FUNCTIONS(FROM_SSL)
+#undef FROM_SSL
+  return 1;
+}
+
 static void load_openssl(void) {
   void *crypto = open_first(openssl_crypto_names, COUNT(openssl_crypto_names));
   if (crypto == NULL) return;
@@ -277,6 +285,7 @@ static void load_openssl(void) {
   BC_OPENSSL_SSL_FUNCTIONS(FROM_SSL)
 #undef FROM_SSL
   openssl_api.has_ssl = 1;
+  openssl_api.has_dtls = load_dtls(ssl);
 
 #define QUIC_CRYPTO(result, name, params) \
   if (!resolve(crypto, #name, &openssl_api.name)) return;
@@ -325,6 +334,11 @@ const struct bc_evp_api *bc_boringssl(void) {
 const struct bc_evp_api *bc_openssl(void) {
   ensure_loaded();
   return openssl_ready ? &openssl_api : NULL;
+}
+
+const struct bc_evp_api *bc_openssl_dtls(void) {
+  const struct bc_evp_api *o = bc_openssl();
+  return o != NULL && o->has_dtls ? o : NULL;
 }
 
 const struct bc_evp_api *bc_openssl_quic(void) {
@@ -409,6 +423,10 @@ uint32_t bc_backend_for(uint32_t cap) {
       if (r != NULL) return BC_BACKEND_RUSTLS;
       if (b != NULL && b->has_ssl) return BC_BACKEND_BORINGSSL;
       if (o != NULL && o->has_ssl) return BC_BACKEND_OPENSSL;
+      return BC_BACKEND_NONE;
+
+    case BC_CAP_DTLS:
+      if (o != NULL && o->has_dtls) return BC_BACKEND_OPENSSL;
       return BC_BACKEND_NONE;
 
     case BC_CAP_QUIC:

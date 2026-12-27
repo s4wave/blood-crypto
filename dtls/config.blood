@@ -1,0 +1,121 @@
+namespace blood_crypto
+
+/// MAX_DER_LENGTH is the largest DER certificate accepted from PEM input or a DTLS peer.
+priv const MAX_DER_LENGTH: u64 = 16384
+
+/// SRTP_EXPORT_LABEL is the RFC 5764 exporter label for SRTP master keys and salts.
+pub const SRTP_EXPORT_LABEL: str = "EXTRACTOR-dtls_srtp"
+
+/// SrtpProfile is a DTLS-SRTP protection profile offered in the use_srtp extension.
+@derive(Copy, Eq, Show)
+pub enum SrtpProfile {
+    /// Aes128CmHmacSha1_80 is AES-128-CM with an 80-bit HMAC-SHA1 tag.
+    Aes128CmHmacSha1_80
+    /// Aes128CmHmacSha1_32 is AES-128-CM with a 32-bit HMAC-SHA1 tag on RTP packets.
+    Aes128CmHmacSha1_32
+    /// AeadAes128Gcm is AES-128-GCM.
+    AeadAes128Gcm
+    /// AeadAes256Gcm is AES-256-GCM.
+    AeadAes256Gcm
+}
+
+/// id returns the IANA DTLS-SRTP protection profile number.
+pub fn SrtpProfile.id(profile: SrtpProfile) -> u16 {
+    match profile {
+        .Aes128CmHmacSha1_80 => 1
+        .Aes128CmHmacSha1_32 => 2
+        .AeadAes128Gcm => 7
+        .AeadAes256Gcm => 8
+    }
+}
+
+/// from_id returns the profile with the given IANA number, or None when it is unsupported.
+pub fn SrtpProfile.from_id(id: u16) -> Option<SrtpProfile> {
+    match id {
+        1 => .Some(.Aes128CmHmacSha1_80)
+        2 => .Some(.Aes128CmHmacSha1_32)
+        7 => .Some(.AeadAes128Gcm)
+        8 => .Some(.AeadAes256Gcm)
+        _ => .None
+    }
+}
+
+/// key_length returns the SRTP master key length in bytes.
+pub fn SrtpProfile.key_length(profile: SrtpProfile) -> u64 {
+    match profile {
+        .AeadAes256Gcm => 32
+        .Aes128CmHmacSha1_80 | .Aes128CmHmacSha1_32 | .AeadAes128Gcm => 16
+    }
+}
+
+/// salt_length returns the SRTP master salt length in bytes.
+pub fn SrtpProfile.salt_length(profile: SrtpProfile) -> u64 {
+    match profile {
+        .Aes128CmHmacSha1_80 | .Aes128CmHmacSha1_32 => 14
+        .AeadAes128Gcm | .AeadAes256Gcm => 12
+    }
+}
+
+/// DtlsConfig holds the certificate and SRTP profiles shared by DTLS 1.2 connections in either role.
+pub linear struct DtlsConfig {
+    /// handle is the native DTLS context pointer.
+    priv handle: std.ffi.MutPtr<u8>
+}
+
+/// new creates a DTLS 1.2 configuration from a PEM certificate and private key.
+/// profiles lists the offered SRTP profiles by preference, and an empty list omits use_srtp.
+pub fn DtlsConfig.new(certificate_pem: [u8], key_pem: [u8], profiles: [SrtpProfile]) -> DtlsConfig needs { Native } fails { CryptoError } {
+    // Encode the profiles as the byte list that the shim expects.
+    if backend_for(.Dtls) == .None { fail .Unavailable }
+    let ids: Vec<u8> = []
+    for profile in profiles { ids.push(profile.id().to_u8()) }
+
+    // Load the certificate and key into a native context.
+    let .Some(handle) = Native.dtls_context_new(certificate_pem, key_pem, ids) else { fail .InvalidInput }
+    DtlsConfig { handle }
+}
+
+/// connect creates the client side of a connection.
+/// mtu is the largest datagram it may send, from 256 to 4096 bytes.
+pub fn DtlsConfig.connect(config: DtlsConfig, mtu: u32) -> DtlsConnection needs { Native } fails { CryptoError } {
+    let .Some(handle) = Native.dtls_new(config.handle, 1, mtu) else { fail .InvalidInput }
+    DtlsConnection { handle }
+}
+
+/// accept creates the server side of a connection.
+/// mtu is the largest datagram it may send, from 256 to 4096 bytes.
+pub fn DtlsConfig.accept(config: DtlsConfig, mtu: u32) -> DtlsConnection needs { Native } fails { CryptoError } {
+    let .Some(handle) = Native.dtls_new(config.handle, 0, mtu) else { fail .InvalidInput }
+    DtlsConnection { handle }
+}
+
+/// free releases the configuration. Connections created from it stay valid.
+pub fn DtlsConfig.free(move config: DtlsConfig) needs { Native } {
+    let DtlsConfig { handle } = move config
+    Native.dtls_context_free(handle)
+}
+
+/// ecdsa_self_signed generates an ECDSA P-256 key and a self-signed certificate valid for days, in PEM format.
+/// The certificate names no host, because WebRTC peers identify it by fingerprint.
+pub fn ecdsa_self_signed(days: u32) -> SelfSignedCert needs { Native } fails { CryptoError } {
+    // Allocate output buffers for the PEM certificate and private key.
+    let cert: Vec<u8> = Vec.filled(MAX_PEM_LENGTH, 0u8)
+    let key: Vec<u8> = Vec.filled(MAX_PEM_LENGTH, 0u8)
+    let cert_len = std.ffi.CSize.from_u64(0)
+    let key_len = std.ffi.CSize.from_u64(0)
+
+    // Generate the pair and slice both buffers to their exact lengths.
+    check(Native.ecdsa_self_signed(days, mut cert[..], mut cert_len, mut key[..], mut key_len))?
+    SelfSignedCert {
+        certificate_pem: cert[..cert_len.to_u64()].to_vec(),
+        key_pem: key[..key_len.to_u64()].to_vec(),
+    }
+}
+
+/// certificate_fingerprint returns the 32-byte SHA-256 fingerprint of the first certificate in certificate_pem.
+pub fn certificate_fingerprint(certificate_pem: [u8]) -> Vec<u8> needs { Native } fails { CryptoError } {
+    let der: Vec<u8> = Vec.filled(MAX_DER_LENGTH, 0u8)
+    let length = std.ffi.CSize.from_u64(0)
+    check(Native.certificate_der(certificate_pem, mut der[..], mut length))?
+    sha256(der[..length.to_u64()])?
+}

@@ -1,0 +1,254 @@
+namespace blood_crypto
+
+/// TEST_MTU is a typical WebRTC datagram limit.
+priv const TEST_MTU: u32 = 1200
+
+/// all_profiles lists every supported SRTP profile, strongest first.
+priv fn all_profiles() -> Vec<SrtpProfile> { [.AeadAes256Gcm, .AeadAes128Gcm, .Aes128CmHmacSha1_80, .Aes128CmHmacSha1_32] }
+
+/// endpoint creates one side of a connection and releases its configuration.
+priv fn endpoint(cert: SelfSignedCert, profiles: [SrtpProfile], is_client: bool, mtu: u32) -> DtlsConnection needs { Native } fails { CryptoError } {
+    let config = DtlsConfig.new(cert.certificate_pem, cert.key_pem, profiles)?
+    defer DtlsConfig.free(move config)
+    if is_client { config.connect(mtu)? } else { config.accept(mtu)? }
+}
+
+/// deliver moves every queued datagram to the other side, advances its handshake, and returns the largest length.
+priv fn deliver(mut from: DtlsConnection, mut to: DtlsConnection) -> u64 needs { Native } fails { CryptoError } {
+    let largest: u64 = 0
+    loop {
+        let .Some(datagram) = from.drain()? else { break }
+        if datagram.len() > largest { largest = datagram.len() }
+        to.feed(datagram)?
+        let _ = to.handshake()?
+    }
+    largest
+}
+
+/// connect_pair runs both handshakes to completion and returns the largest datagram, failing if they stall.
+priv fn connect_pair(mut client: DtlsConnection, mut server: DtlsConnection) -> u64 needs { Native } fails { CryptoError } {
+    let largest: u64 = 0
+    for _ in 0..8 {
+        let client_step = client.handshake()?
+        largest = std.num.max(largest, deliver(mut client, mut server)?)
+        let server_step = server.handshake()?
+        largest = std.num.max(largest, deliver(mut server, mut client)?)
+        if client_step == .Ready && server_step == .Ready { return largest }
+    }
+    fail .Failed
+}
+
+test "ECDSA P-256 self-signed certificate and SHA-256 fingerprint" {
+    provide { Native } {
+        assert backend_for(.Dtls) == .OpenSsl
+        let first = ecdsa_self_signed(30)?
+        let second = ecdsa_self_signed(30)?
+        assert std.text.from_utf8_slice(first.certificate_pem)?.starts_with("-----BEGIN CERTIFICATE-----")
+        assert std.text.from_utf8_slice(first.key_pem)?.starts_with("-----BEGIN PRIVATE KEY-----")
+        assert certificate_fingerprint(first.certificate_pem)?.len() == SHA256_LENGTH
+        assert certificate_fingerprint(first.certificate_pem)? == certificate_fingerprint(first.certificate_pem)?
+        assert certificate_fingerprint(first.certificate_pem)? != certificate_fingerprint(second.certificate_pem)?
+
+        // Reject a bad lifetime, input without a certificate, and a key from another certificate.
+        assert (try ecdsa_self_signed(0)) is .Err(.InvalidInput)
+        assert (try certificate_fingerprint(first.key_pem)) is .Err(.InvalidInput)
+        let mixed = SelfSignedCert { certificate_pem: first.certificate_pem.clone(), key_pem: second.key_pem.clone() }
+        let refused = try endpoint(mixed, [], true, TEST_MTU)
+        match move refused {
+            .Ok(conn) => { conn.free(); assert false }
+            .Err(e) => { assert e == .InvalidInput }
+        }
+    }
+}
+
+test "certificate fingerprint matches the openssl command" {
+    // The openssl command generated this certificate and printed its fingerprint.
+    let pem: Vec<str> = [
+        "-----BEGIN CERTIFICATE-----",
+        "MIIBeTCCAR+gAwIBAgIUVhHaAyiObuOu5ZunmpfsD8P7EfEwCgYIKoZIzj0EAwIw",
+        "EjEQMA4GA1UEAwwHZXhhbXBsZTAeFw0yNjEyMjcwNTI5NTBaFw0zNjEyMjQwNTI5",
+        "NTBaMBIxEDAOBgNVBAMMB2V4YW1wbGUwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNC",
+        "AASIpxNo6W4VejpAFGVI731+89ByNQZRPkB3MjJHbv5hZHsxtmgLGaBGTWBZVYqZ",
+        "Qd8C89nUmlunKOUmyCGGwbbjo1MwUTAdBgNVHQ4EFgQUkfZw0AiOdEk0maSN2tv2",
+        "DoZHv6wwHwYDVR0jBBgwFoAUkfZw0AiOdEk0maSN2tv2DoZHv6wwDwYDVR0TAQH/",
+        "BAUwAwEB/zAKBggqhkjOPQQDAgNIADBFAiEAxcG56IFjEJvqtRGBfxQmYWmymLb2",
+        "7Wu8MfWMnpKUnnECIGwdmO2tWTomXhmDWJLfn8UNVcMMBg4KjDlXwB4/55QE",
+        "-----END CERTIFICATE-----",
+        "",
+    ]
+    provide { Native } {
+        assert to_hex(certificate_fingerprint(std.bytes.of_str(std.text.join(pem, "\n")))?) ==
+            "8d9b27749cdc768ef957ae02a503fc7697b9aacf5da66d09d929f10f2967b5cf"
+    }
+}
+
+test "DTLS 1.2 handshake exports matching SRTP keys for every profile" {
+    provide { Native } {
+        for profile in all_profiles() {
+            let client_cert = ecdsa_self_signed(1)?
+            let server_cert = ecdsa_self_signed(1)?
+            let client = endpoint(client_cert, [profile], true, TEST_MTU)?
+            defer DtlsConnection.free(move client)
+            let server = endpoint(server_cert, all_profiles(), false, TEST_MTU)?
+            defer DtlsConnection.free(move server)
+
+            // Nothing is available until the handshake finishes.
+            assert client.write([1u8])? == .WantInput
+            assert client.srtp_profile() == .None
+            assert (try client.export_keying_material(SRTP_EXPORT_LABEL, 60)) is .Err(.Failed)
+            assert (try client.peer_fingerprint()) is .Err(.Failed)
+
+            assert connect_pair(mut client, mut server)? <= TEST_MTU.to_u64()
+            assert client.version() == 0xfefd
+            assert server.version() == 0xfefd
+            assert client.timeout() == std.u64.MAX
+            assert client.srtp_profile() == .Some(profile)
+            assert server.srtp_profile() == .Some(profile)
+
+            // Each side holds the certificate that the other side presented.
+            assert client.peer_fingerprint()? == certificate_fingerprint(server_cert.certificate_pem)?
+            assert server.peer_fingerprint()? == certificate_fingerprint(client_cert.certificate_pem)?
+
+            // Both sides derive the same master keys and salts, and another label derives other bytes.
+            let length = 2 * (profile.key_length() + profile.salt_length())
+            let keys = client.export_keying_material(SRTP_EXPORT_LABEL, length)?
+            assert keys.len() == length
+            assert keys == server.export_keying_material(SRTP_EXPORT_LABEL, length)?
+            assert keys != Vec.filled(length, 0u8)
+            assert keys != client.export_keying_material("EXPORTER-other", length)?
+            assert keys[..profile.key_length()].to_vec() != keys[profile.key_length()..2 * profile.key_length()].to_vec()
+        }
+    }
+}
+
+test "SRTP profile IDs and lengths (RFC 5764 and RFC 7714)" {
+    let expected: Vec<(u16, u64, u64)> = [(8, 32, 12), (7, 16, 12), (1, 16, 14), (2, 16, 14)]
+    for i in 0..4 {
+        let profile = all_profiles()[i]
+        let (id, key, salt) = expected[i]
+        assert profile.id() == id
+        assert SrtpProfile.from_id(id) == .Some(profile)
+        assert profile.key_length() == key
+        assert profile.salt_length() == salt
+    }
+    assert SrtpProfile.from_id(0) == .None
+    assert SrtpProfile.from_id(5) == .None
+}
+
+test "DTLS connects without SRTP when the peers share no profile" {
+    provide { Native } {
+        let cert = ecdsa_self_signed(1)?
+        let client = endpoint(cert, [.AeadAes128Gcm], true, TEST_MTU)?
+        defer DtlsConnection.free(move client)
+        let server = endpoint(cert, [.Aes128CmHmacSha1_80], false, TEST_MTU)?
+        defer DtlsConnection.free(move server)
+        let _ = connect_pair(mut client, mut server)?
+        assert client.srtp_profile() == .None
+        assert server.srtp_profile() == .None
+
+        // A connection for data channels alone need not offer use_srtp.
+        let plain_client = endpoint(cert, [], true, TEST_MTU)?
+        defer DtlsConnection.free(move plain_client)
+        let plain_server = endpoint(cert, all_profiles(), false, TEST_MTU)?
+        defer DtlsConnection.free(move plain_server)
+        let _ = connect_pair(mut plain_client, mut plain_server)?
+        assert plain_server.srtp_profile() == .None
+    }
+}
+
+test "DTLS application data keeps message boundaries and drops bad datagrams" {
+    provide { Native } {
+        let cert = ecdsa_self_signed(1)?
+        let client = endpoint(cert, all_profiles(), true, TEST_MTU)?
+        defer DtlsConnection.free(move client)
+        let server = endpoint(cert, all_profiles(), false, TEST_MTU)?
+        defer DtlsConnection.free(move server)
+        let _ = connect_pair(mut client, mut server)?
+
+        // The largest message fills one datagram without passing the MTU.
+        let largest: Vec<u8> = Vec.filled(client.max_write(), 0x5au8)
+        assert largest.len() > 1100
+        assert (try client.write([])) is .Err(.InvalidInput)
+        assert (try client.write(Vec.filled(largest.len() + 1, 0u8))) is .Err(.InvalidInput)
+        assert client.write(std.bytes.of_str("ping"))? == .Ready
+        assert client.write(largest)? == .Ready
+        let .Some(first) = client.drain()? else { assert false; return }
+        let .Some(second) = client.drain()? else { assert false; return }
+        assert client.drain()? is .None
+        assert second.len() <= TEST_MTU.to_u64()
+
+        // Queue noise, a truncated copy, a forged copy and a replay around the real datagrams.
+        server.feed([0x16u8, 0xfeu8])?
+        server.feed(first[..first.len() - 1])?
+        server.feed(flip(first, first.len() - 1))?
+        server.feed(first)?
+        server.feed(first)?
+        server.feed(second)?
+        assert server.read(2048)? == (.Ready, std.bytes.of_str("ping"))
+        assert server.read(2048)? == (.Ready, largest)
+        assert server.read(2048)? == (.WantInput, [])
+
+        // The server can answer, and close_notify ends the client's stream.
+        assert server.write(std.bytes.of_str("pong"))? == .Ready
+        server.shutdown()?
+        loop {
+            let .Some(datagram) = server.drain()? else { break }
+            client.feed(datagram)?
+        }
+        assert client.read(2)? == (.Ready, std.bytes.of_str("po"))
+        assert client.read(2)? == (.Ready, std.bytes.of_str("ng"))
+        assert client.read(64)? == (.Closed, [])
+    }
+}
+
+test "DTLS fragments its handshake to the MTU and checks MTU bounds" {
+    provide { Native } {
+        let cert = ecdsa_self_signed(1)?
+        for mtu in [256u32, 576u32, 4096u32] {
+            let client = endpoint(cert, all_profiles(), true, mtu)?
+            defer DtlsConnection.free(move client)
+            let server = endpoint(cert, all_profiles(), false, mtu)?
+            defer DtlsConnection.free(move server)
+            assert connect_pair(mut client, mut server)? <= mtu.to_u64()
+        }
+        for mtu in [0u32, 255u32, 4097u32] {
+            match try endpoint(cert, [], true, mtu) {
+                .Ok(conn) => { conn.free(); assert false }
+                .Err(e) => { assert e == .InvalidInput }
+            }
+        }
+    }
+}
+
+test "DTLS retransmits lost flights when its timer expires" {
+    provide { Native } {
+        let cert = ecdsa_self_signed(1)?
+        let client = endpoint(cert, all_profiles(), true, TEST_MTU)?
+        defer DtlsConnection.free(move client)
+        let server = endpoint(cert, all_profiles(), false, TEST_MTU)?
+        defer DtlsConnection.free(move server)
+
+        // Lose the first ClientHello. A tick before the deadline sends nothing.
+        assert client.handshake()? == .WantInput
+        let .Some(lost) = client.drain()? else { assert false; return }
+        assert client.drain()? is .None
+        client.tick()?
+        assert client.drain()? is .None
+
+        // OpenSSL reads its own clock, so tick until the deadline passes and the flight goes out again.
+        let wait = client.timeout()
+        assert wait > 0 && wait <= 1000000
+        let again: Vec<u8> = []
+        loop {
+            client.tick()?
+            if client.drain()? is .Some(datagram) {
+                again = datagram
+                break
+            }
+        }
+        assert again.len() == lost.len()
+        server.feed(again)?
+        let _ = connect_pair(mut client, mut server)?
+        assert client.export_keying_material(SRTP_EXPORT_LABEL, 60)? == server.export_keying_material(SRTP_EXPORT_LABEL, 60)?
+    }
+}

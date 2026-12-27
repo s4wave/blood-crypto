@@ -1,4 +1,4 @@
-/* TLS 1.3 over memory buffers and self-signed Ed25519 X.509 certificates.
+/* TLS 1.3 over memory buffers and self-signed Ed25519 and ECDSA P-256 X.509 certificates.
  *
  * TLS priority:
  *   1. rustls (rustls-ffi)
@@ -52,7 +52,7 @@ struct bc_tls_conn {
   size_t tx_cap;
 };
 
-static int refuse_password(char *buffer, int size, int writing, void *data) {
+int bc_refuse_password(char *buffer, int size, int writing, void *data) {
   (void)buffer, (void)size, (void)writing, (void)data;
   return -1;
 }
@@ -209,7 +209,7 @@ struct bc_tls_ctx *bc_tls_client_new(const uint8_t *roots, size_t roots_len) {
   SSL_CTX *ssl_ctx = evp_new_context(e, e->TLS_client_method());
   BIO *in = e->BIO_new_mem_buf(roots, (int)roots_len);
   int count = 0, ok = ssl_ctx != NULL && in != NULL;
-  for (X509 *cert; ok && (cert = e->PEM_read_bio_X509(in, NULL, refuse_password, NULL)) != NULL; count++) {
+  for (X509 *cert; ok && (cert = e->PEM_read_bio_X509(in, NULL, bc_refuse_password, NULL)) != NULL; count++) {
     ok = e->X509_STORE_add_cert(e->SSL_CTX_get_cert_store(ssl_ctx), cert) == 1;
     e->X509_free(cert);
   }
@@ -272,9 +272,9 @@ struct bc_tls_ctx *bc_tls_server_new(const uint8_t *chain, size_t chain_len, con
   SSL_CTX *ssl_ctx = evp_new_context(e, e->TLS_server_method());
   BIO *chain_in = e->BIO_new_mem_buf(chain, (int)chain_len);
   BIO *key_in = e->BIO_new_mem_buf(key, (int)key_len);
-  EVP_PKEY *pkey = key_in == NULL ? NULL : e->PEM_read_bio_PrivateKey(key_in, NULL, refuse_password, NULL);
+  EVP_PKEY *pkey = key_in == NULL ? NULL : e->PEM_read_bio_PrivateKey(key_in, NULL, bc_refuse_password, NULL);
   int count = 0, ok = ssl_ctx != NULL && chain_in != NULL && pkey != NULL;
-  for (X509 *cert; ok && (cert = e->PEM_read_bio_X509(chain_in, NULL, refuse_password, NULL)) != NULL; count++) {
+  for (X509 *cert; ok && (cert = e->PEM_read_bio_X509(chain_in, NULL, bc_refuse_password, NULL)) != NULL; count++) {
     if (count == 0) {
       ok = e->SSL_CTX_use_certificate(ssl_ctx, cert) == 1;
       e->X509_free(cert);
@@ -522,7 +522,7 @@ int bc_tls_shutdown(struct bc_tls_conn *conn) {
 }
 
 /* -------------------------------------------------------------------------
- * Self-signed Ed25519 X.509 certificate generation (BoringSSL / OpenSSL)
+ * Self-signed X.509 certificate generation: Ed25519 (BoringSSL / OpenSSL), ECDSA P-256 (OpenSSL)
  * ------------------------------------------------------------------------- */
 static int add_extension(const struct bc_evp_api *e, X509 *cert, int nid, const char *value) {
   X509_EXTENSION *extension = e->X509V3_EXT_nconf_nid(NULL, NULL, nid, value);
@@ -531,9 +531,8 @@ static int add_extension(const struct bc_evp_api *e, X509 *cert, int nid, const 
   return ok;
 }
 
-static int fill_certificate(const struct bc_evp_api *e, X509 *cert, EVP_PKEY *pkey, const char *host, uint32_t days) {
-  char alternative[MAX_NAME + 5] = "DNS:";
-  memcpy(alternative + 4, host, strlen(host) + 1);
+/* fill_identity sets every field of a self-issued version 3 certificate except its extensions and signature. */
+static int fill_identity(const struct bc_evp_api *e, X509 *cert, EVP_PKEY *pkey, const char *common_name, uint32_t days) {
   uint64_t serial = 0;
   if (e->RAND_bytes((unsigned char *)&serial, sizeof serial) != 1) return 0;
   serial = (serial >> 1) | 1;
@@ -542,8 +541,16 @@ static int fill_certificate(const struct bc_evp_api *e, X509 *cert, EVP_PKEY *pk
   return e->X509_set_version(cert, 2) == 1 && e->ASN1_INTEGER_set_uint64(e->X509_get_serialNumber(cert), serial) == 1 &&
          e->X509_gmtime_adj(e->X509_getm_notBefore(cert), -3600) != NULL &&
          e->X509_gmtime_adj(e->X509_getm_notAfter(cert), (long)days * 86400) != NULL && e->X509_set_pubkey(cert, pkey) == 1 &&
-         e->X509_NAME_add_entry_by_txt(subject, "CN", MBSTRING_UTF8, (const unsigned char *)"blood-crypto", 12, -1, 0) == 1 &&
-         e->X509_set_issuer_name(cert, subject) == 1 && add_extension(e, cert, NID_BASIC_CONSTRAINTS, "critical,CA:TRUE") &&
+         e->X509_NAME_add_entry_by_txt(subject, "CN", MBSTRING_UTF8, (const unsigned char *)common_name,
+                                       (int)strlen(common_name), -1, 0) == 1 &&
+         e->X509_set_issuer_name(cert, subject) == 1;
+}
+
+static int fill_certificate(const struct bc_evp_api *e, X509 *cert, EVP_PKEY *pkey, const char *host, uint32_t days) {
+  char alternative[MAX_NAME + 5] = "DNS:";
+  memcpy(alternative + 4, host, strlen(host) + 1);
+  return fill_identity(e, cert, pkey, "blood-crypto", days) &&
+         add_extension(e, cert, NID_BASIC_CONSTRAINTS, "critical,CA:TRUE") &&
          add_extension(e, cert, NID_SUBJECT_ALT_NAME, alternative) && e->X509_sign(cert, pkey, NULL) > 0;
 }
 
@@ -552,6 +559,18 @@ static int bio_take(const struct bc_evp_api *e, BIO *bio, uint8_t *out, size_t o
   if (size == 0 || size > out_len || size > INT_MAX || e->BIO_read(bio, out, (int)size) != (int)size) return 0;
   *written = size;
   return 1;
+}
+
+static int write_pem_pair(const struct bc_evp_api *e, X509 *cert, EVP_PKEY *pkey, uint8_t *cert_out, size_t cert_out_len,
+                          size_t *cert_written, uint8_t *key_out, size_t key_out_len, size_t *key_written) {
+  BIO *cert_bio = e->BIO_new(e->BIO_s_mem()), *key_bio = e->BIO_new(e->BIO_s_mem());
+  int ok = cert_bio != NULL && key_bio != NULL && e->PEM_write_bio_X509(cert_bio, cert) == 1 &&
+           e->PEM_write_bio_PKCS8PrivateKey(key_bio, pkey, NULL, NULL, 0, NULL, NULL) == 1 &&
+           bio_take(e, cert_bio, cert_out, cert_out_len, cert_written) &&
+           bio_take(e, key_bio, key_out, key_out_len, key_written);
+  e->BIO_free(key_bio);
+  e->BIO_free(cert_bio);
+  return ok;
 }
 
 int bc_tls_self_signed(const uint8_t *seed, size_t seed_len, const uint8_t *name, size_t name_len, uint32_t days,
@@ -565,18 +584,51 @@ int bc_tls_self_signed(const uint8_t *seed, size_t seed_len, const uint8_t *name
   e->ERR_clear_error();
   EVP_PKEY *pkey = e->EVP_PKEY_new_raw_private_key(bc_nid_ed25519(e), NULL, seed, seed_len);
   X509 *cert = e->X509_new();
-  BIO *cert_bio = e->BIO_new(e->BIO_s_mem()), *key_bio = e->BIO_new(e->BIO_s_mem());
-  int ok = pkey != NULL && cert != NULL && cert_bio != NULL && key_bio != NULL && fill_certificate(e, cert, pkey, host, days) &&
-           e->PEM_write_bio_X509(cert_bio, cert) == 1 &&
-           e->PEM_write_bio_PKCS8PrivateKey(key_bio, pkey, NULL, NULL, 0, NULL, NULL) == 1 &&
-           bio_take(e, cert_bio, cert_out, cert_out_len, cert_written) &&
-           bio_take(e, key_bio, key_out, key_out_len, key_written);
-  e->BIO_free(key_bio);
-  e->BIO_free(cert_bio);
+  int ok = pkey != NULL && cert != NULL && fill_certificate(e, cert, pkey, host, days) &&
+           write_pem_pair(e, cert, pkey, cert_out, cert_out_len, cert_written, key_out, key_out_len, key_written);
   e->X509_free(cert);
   e->EVP_PKEY_free(pkey);
   e->ERR_clear_error();
   return ok ? BC_OK : BC_ERR_FAILED;
+}
+
+/* A WebRTC peer checks the certificate's fingerprint instead of its name, so this certificate has no extensions. */
+int bc_ecdsa_self_signed(uint32_t days, uint8_t *cert_out, size_t cert_out_len, size_t *cert_written, uint8_t *key_out,
+                         size_t key_out_len, size_t *key_written) {
+  const struct bc_evp_api *o = bc_openssl();
+  if (o == NULL) return BC_ERR_UNAVAILABLE;
+  if (days == 0 || days > 3650) return BC_ERR_INVALID;
+
+  o->ERR_clear_error();
+  EVP_PKEY *pkey = o->EVP_PKEY_Q_keygen(NULL, NULL, "EC", "P-256");
+  X509 *cert = o->X509_new();
+  int ok = pkey != NULL && cert != NULL && fill_identity(o, cert, pkey, "WebRTC", days) &&
+           o->X509_sign(cert, pkey, o->EVP_sha256()) > 0 &&
+           write_pem_pair(o, cert, pkey, cert_out, cert_out_len, cert_written, key_out, key_out_len, key_written);
+  o->X509_free(cert);
+  o->EVP_PKEY_free(pkey);
+  o->ERR_clear_error();
+  return ok ? BC_OK : BC_ERR_FAILED;
+}
+
+int bc_certificate_der(const uint8_t *pem, size_t pem_len, uint8_t *out, size_t out_len, size_t *written) {
+  const struct bc_evp_api *o = bc_openssl();
+  if (o == NULL) return BC_ERR_UNAVAILABLE;
+  if (pem_len == 0 || pem_len > INT_MAX) return BC_ERR_INVALID;
+
+  o->ERR_clear_error();
+  BIO *in = o->BIO_new_mem_buf(pem, (int)pem_len);
+  X509 *cert = in == NULL ? NULL : o->PEM_read_bio_X509(in, NULL, bc_refuse_password, NULL);
+  int size = cert == NULL ? 0 : o->i2d_X509(cert, NULL);
+  int ok = size > 0 && (size_t)size <= out_len;
+  if (ok) {
+    unsigned char *end = out;
+    *written = (size_t)o->i2d_X509(cert, &end);
+  }
+  o->X509_free(cert);
+  o->BIO_free(in);
+  o->ERR_clear_error();
+  return ok ? BC_OK : BC_ERR_INVALID;
 }
 #else
 typedef int bc_native_tls_unused;

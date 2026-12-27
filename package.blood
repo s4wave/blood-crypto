@@ -1,7 +1,7 @@
 /// blood_crypto provides audited cryptography FFI bindings for Blood.
 ///
 /// Backends are loaded dynamically at run time in strict priority order:
-/// libsodium, rustls, BoringSSL, OpenSSL 3/4 (and OpenSSL 3.5+ for QUIC),
+/// libsodium, rustls, BoringSSL, OpenSSL 3/4 (alone for DTLS, and 3.5+ for QUIC),
 /// plus the official BLAKE3 1.8.9 C implementation.
 Package {
     name: "blood_crypto"
@@ -56,6 +56,26 @@ Package {
             "bc_tls_read",
             "bc_tls_shutdown",
             "bc_tls_self_signed",
+            "bc_ecdsa_self_signed",
+            "bc_certificate_der",
+            "bc_dtls_context_new",
+            "bc_dtls_context_free",
+            "bc_dtls_new",
+            "bc_dtls_free",
+            "bc_dtls_handshake",
+            "bc_dtls_version",
+            "bc_dtls_feed",
+            "bc_dtls_pending",
+            "bc_dtls_drain",
+            "bc_dtls_timeout",
+            "bc_dtls_tick",
+            "bc_dtls_max_write",
+            "bc_dtls_write",
+            "bc_dtls_read",
+            "bc_dtls_srtp_profile",
+            "bc_dtls_export",
+            "bc_dtls_peer_certificate",
+            "bc_dtls_shutdown",
             "bc_quic_identity_new",
             "bc_quic_identity_free",
             "bc_quic_new",
@@ -84,6 +104,7 @@ Package {
                 "native/crypto.c",
                 "native/field.c",
                 "native/tls.c",
+                "native/dtls.c",
                 "native/quic.c",
                 "native/blake3_dispatch.c",
                 "wasm/webcrypto.c",

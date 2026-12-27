@@ -77,6 +77,8 @@ pub enum Capability {
     Aes128Ctr
     /// Aes128Gcm is AES-128-GCM AEAD.
     Aes128Gcm
+    /// Dtls is memory-buffered DTLS 1.2 with SRTP key negotiation.
+    Dtls
 }
 
 /// Native lists the C FFI symbols exported by blood_crypto.
@@ -234,6 +236,72 @@ pub shareable extern service Native {
         mut key_length: std.ffi.CSize,
     ) -> i32 = "bc_tls_self_signed"
 
+    /// ecdsa_self_signed generates a self-signed ECDSA P-256 PEM certificate and key.
+    priv fn ecdsa_self_signed(
+        days: u32,
+        mut certificate: [u8],
+        mut certificate_length: std.ffi.CSize,
+        mut key: [u8],
+        mut key_length: std.ffi.CSize,
+    ) -> i32 = "bc_ecdsa_self_signed"
+
+    /// certificate_der converts the first PEM certificate to DER.
+    priv fn certificate_der(pem: [u8], mut out: [u8], mut written: std.ffi.CSize) -> i32 = "bc_certificate_der"
+
+    /// dtls_context_new builds a DTLS 1.2 context from a PEM certificate, key and SRTP profile IDs.
+    priv fn dtls_context_new(certificate: [u8], key: [u8], profiles: [u8]) -> Option<std.ffi.MutPtr<u8>> = "bc_dtls_context_new"
+
+    /// dtls_context_free releases a DTLS context.
+    priv fn dtls_context_free(context: std.ffi.MutPtr<u8>) = "bc_dtls_context_free"
+
+    /// dtls_new creates a client or server DTLS connection.
+    priv fn dtls_new(context: std.ffi.MutPtr<u8>, is_client: u32, mtu: u32) -> Option<std.ffi.MutPtr<u8>> = "bc_dtls_new"
+
+    /// dtls_free releases a DTLS connection.
+    priv fn dtls_free(connection: std.ffi.MutPtr<u8>) = "bc_dtls_free"
+
+    /// dtls_handshake advances the DTLS handshake.
+    priv fn dtls_handshake(connection: std.ffi.MutPtr<u8>) -> i32 = "bc_dtls_handshake"
+
+    /// dtls_version returns the negotiated DTLS protocol version.
+    priv fn dtls_version(connection: std.ffi.MutPtr<u8>) -> i32 = "bc_dtls_version"
+
+    /// dtls_feed queues one incoming datagram.
+    priv fn dtls_feed(connection: std.ffi.MutPtr<u8>, data: [u8]) -> i32 = "bc_dtls_feed"
+
+    /// dtls_pending returns the length of the next outgoing datagram, or 0.
+    priv fn dtls_pending(connection: std.ffi.MutPtr<u8>) -> u64 = "bc_dtls_pending"
+
+    /// dtls_drain takes the next outgoing datagram, whose length out must match.
+    priv fn dtls_drain(connection: std.ffi.MutPtr<u8>, mut out: [u8]) -> i32 = "bc_dtls_drain"
+
+    /// dtls_timeout returns microseconds until the retransmission timer expires.
+    priv fn dtls_timeout(connection: std.ffi.MutPtr<u8>) -> u64 = "bc_dtls_timeout"
+
+    /// dtls_tick retransmits the last flight if its timer has expired.
+    priv fn dtls_tick(connection: std.ffi.MutPtr<u8>) -> i32 = "bc_dtls_tick"
+
+    /// dtls_max_write returns the most plaintext that fits one datagram.
+    priv fn dtls_max_write(connection: std.ffi.MutPtr<u8>) -> u64 = "bc_dtls_max_write"
+
+    /// dtls_write encrypts one application message into one datagram.
+    priv fn dtls_write(connection: std.ffi.MutPtr<u8>, data: [u8]) -> i32 = "bc_dtls_write"
+
+    /// dtls_read decrypts application bytes from the next record into out.
+    priv fn dtls_read(connection: std.ffi.MutPtr<u8>, mut out: [u8], mut read: std.ffi.CSize) -> i32 = "bc_dtls_read"
+
+    /// dtls_srtp_profile returns the negotiated SRTP protection profile ID, or 0.
+    priv fn dtls_srtp_profile(connection: std.ffi.MutPtr<u8>) -> u32 = "bc_dtls_srtp_profile"
+
+    /// dtls_export derives keying material from the session with an RFC 5705 label.
+    priv fn dtls_export(connection: std.ffi.MutPtr<u8>, label: [u8], mut out: [u8]) -> i32 = "bc_dtls_export"
+
+    /// dtls_peer_certificate copies the peer's DER certificate.
+    priv fn dtls_peer_certificate(connection: std.ffi.MutPtr<u8>, mut out: [u8], mut written: std.ffi.CSize) -> i32 = "bc_dtls_peer_certificate"
+
+    /// dtls_shutdown queues a DTLS close_notify alert.
+    priv fn dtls_shutdown(connection: std.ffi.MutPtr<u8>) -> i32 = "bc_dtls_shutdown"
+
     /// quic_identity_new creates a QUIC TLS identity from an Ed25519 seed and extension.
     priv fn quic_identity_new(seed: [u8], extension: [u8]) -> Option<std.ffi.MutPtr<u8>> = "bc_quic_identity_new"
 
@@ -355,6 +423,7 @@ priv fn capability_id(cap: Capability) -> u32 {
         .HmacSha1 => 17
         .Aes128Ctr => 18
         .Aes128Gcm => 19
+        .Dtls => 20
     }
 }
 

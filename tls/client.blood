@@ -3,14 +3,14 @@ namespace blood_crypto
 /// MAX_PEM_LENGTH is the buffer capacity used when generating self-signed PEM artifacts.
 priv const MAX_PEM_LENGTH: u64 = 8192
 
-/// TlsStep describes the outcome of a non-blocking TLS operation.
+/// TlsStep describes the outcome of a non-blocking TLS or DTLS operation.
 @derive(Copy, Eq, Show)
 pub enum TlsStep {
     /// Ready means the handshake finished or data was transferred.
     Ready
     /// WantInput means the connection needs more peer bytes before making progress.
     WantInput
-    /// Closed means the peer cleanly closed the TLS stream.
+    /// Closed means the peer cleanly closed the connection.
     Closed
 }
 
