@@ -127,3 +127,59 @@ test "AES-GCM (NIST SP 800-38D test cases 4 and 16) and refusals" {
         assert (try Aead.Aes128Gcm.open(key128, nonce, ad, sealed[..15])) is .Err(.InvalidInput)
     }
 }
+
+test "SRTP protection profile table is complete" {
+    let seen: Vec<SrtpProfile> = []
+    for id in 0..256u16 {
+        match SrtpProfile.from_id(id) {
+            .Some(profile) => {
+                assert profile.id() == id
+                assert profile.key_length() == 16 || profile.key_length() == 32
+                assert profile.salt_length() == 12 || profile.salt_length() == 14
+                seen.push(profile)
+            }
+            .None => {}
+        }
+    }
+
+    // Exactly the four profiles are known, and each maps from its own IANA number.
+    assert seen.len() == 4
+    for profile in seen { assert SrtpProfile.from_id(profile.id()) == .Some(profile) }
+}
+
+test "SRTP keystream depends on the whole counter block" {
+    provide { Native } {
+        // RFC 3711 makes the AES-CM counter block from the SRTP master salt, the SSRC and the
+        // packet index, and the low 16 bits count the blocks of one packet.
+        let key = unhex("2b7e151628aed2a6abf7158809cf4f3c")?
+        let base = unhex("0ec675ad498afeebb6960b3aabe60000")?
+        let next_block = unhex("0ec675ad498afeebb6960b3aabe60001")?
+        let other_ssrc = unhex("0ec675ad498afeefb6960b3aabe60000")?
+
+        let plain = Vec.filled(32, 0u8)
+        let first = plain.clone()
+        aes128_ctr(key, base, mut first[..])?
+        let second = plain.clone()
+        aes128_ctr(key, next_block, mut second[..])?
+        let third = plain.clone()
+        aes128_ctr(key, other_ssrc, mut third[..])?
+
+        // Moving to the next block or to another SSRC changes the keystream.
+        assert first != second
+        assert first != third
+
+        // The call is its own inverse, and a one-byte buffer still transforms.
+        aes128_ctr(key, base, mut first[..])?
+        assert first == plain
+        let one = pattern(1)
+        let before = one.clone()
+        aes128_ctr(key, base, mut one[..])?
+        assert one != before
+        aes128_ctr(key, base, mut one[..])?
+        assert one == before
+
+        // A key that is not 16 bytes and a counter that is not 16 bytes are refused.
+        assert (try aes128_ctr(key[..8].to_vec(), base, mut one[..])) is .Err(.InvalidInput)
+        assert (try aes128_ctr(key, base[..15].to_vec(), mut one[..])) is .Err(.InvalidInput)
+    }
+}

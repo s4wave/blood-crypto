@@ -3,6 +3,20 @@ namespace blood_crypto
 /// to_hex encodes bytes as a lowercase hexadecimal string.
 priv fn to_hex(bytes: [u8]) -> str { std.enc.hex_str(bytes) }
 
+/// pattern returns n bytes where byte i is i modulo 251, so a test can fill a buffer of any length.
+priv fn pattern(n: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(n)
+    for i in 0..n { out.push((i % 251).to_u8()) }
+    out
+}
+
+/// counter_bytes returns n bytes that count from 1, as the RFC 2202 key vectors do.
+priv fn counter_bytes(n: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(n)
+    for i in 0..n { out.push((i + 1).to_u8()) }
+    out
+}
+
 test "backends: reports installed backends in priority order" {
     provide { Native } {
         let backends = available_backends()
@@ -266,5 +280,220 @@ test "TLS 1.3 handshake and encrypted data exchange" {
         let .Ok((rstep, data)) = read_res else { assert false; return }
         assert rstep == .Ready
         assert data == std.bytes.of_str("ping")
+    }
+}
+
+test "digests at the block boundaries and with short input" {
+    provide { Native } {
+        // Empty input is a valid message for every digest.
+        assert to_hex(sha256([])?) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        assert to_hex(sha1([])?) == "da39a3ee5e6b4b0d3255bfef95601890afd80709"
+        assert to_hex(sha512([])?) ==
+            "cf83e1357eefb8bdf1542850d66d8007d620e4050b5715dc83f4a921d36ce9ce47d0d13c5d85f2b0ff8318d2877eec2f63b931bd47417a81a538327af927da3e"
+
+        // SHA-256 around its 55, 56 and 64 byte padding thresholds.
+        assert to_hex(sha256(pattern(1))?) == "6e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d"
+        assert to_hex(sha256(pattern(55))?) == "463eb28e72f82e0a96c0a4cc53690c571281131f672aa229e0d45ae59b598b59"
+        assert to_hex(sha256(pattern(56))?) == "da2ae4d6b36748f2a318f23e7ab1dfdf45acdc9d049bd80e59de82a60895f562"
+        assert to_hex(sha256(pattern(63))?) == "29af2686fd53374a36b0846694cc342177e428d1647515f078784d69cdb9e488"
+        assert to_hex(sha256(pattern(64))?) == "fdeab9acf3710362bd2658cdc9a29e8f9c757fcf9811603a8c447cd1d9151108"
+        assert to_hex(sha256(pattern(65))?) == "4bfd2c8b6f1eec7a2afeb48b934ee4b2694182027e6d0fc075074f2fabb31781"
+        assert to_hex(sha1(pattern(56))?) == "636e2ec698dac903498e648bd2f3af641d3c88cb"
+        assert to_hex(sha512(pattern(1))?) ==
+            "b8244d028981d693af7b456af8efa4cad63d282e19ff14942c246e50d9351d22704a802a71c3580b6370de4ceb293c324a8423342557d4e5c38438f0e36910ee"
+    }
+}
+
+test "streaming SHA-256 matches one-shot at every chunk split" {
+    provide { Native } {
+        let message = pattern(200)
+        let expected = to_hex(sha256(message)?)
+
+        // Split the message into two pieces at each interesting offset.
+        for cut in [1u64, 55u64, 56u64, 63u64, 64u64, 128u64, 199u64] {
+            let hasher = Sha256.new()?
+            let first = try hasher.update(message[..cut])
+            let mid = try hasher.snapshot()
+            let second = try hasher.update(message[cut..])
+            let full = hasher.finish()?
+            assert first is .Ok(_) && second is .Ok(_)
+            let .Ok(mid_bytes) = mid else { assert false; return }
+            assert to_hex(mid_bytes) == to_hex(sha256(message[..cut])?)
+            assert to_hex(full) == expected
+        }
+
+        // An empty update leaves the state unchanged, and free releases a hasher without a digest.
+        let hasher = Sha256.new()?
+        let _ = try hasher.update([])
+        let _ = try hasher.update(message)
+        let _ = try hasher.update([])
+        assert to_hex(hasher.finish()?) == expected
+        let spare = Sha256.new()?
+        spare.free()
+
+        // The value-typed state gives the same digest from one split, and summing does not change it.
+        let vstate = sha256_state_init()?
+        sha256_state_update(mut vstate[..], message[..56])?
+        let head = sha256_state_sum(vstate)?
+        sha256_state_update(mut vstate[..], [])?
+        sha256_state_update(mut vstate[..], message[56..])?
+        assert to_hex(head) == to_hex(sha256(message[..56])?)
+        assert to_hex(sha256_state_sum(vstate)?) == expected
+    }
+}
+
+test "BLAKE3 output lengths and derived key lengths" {
+    provide { Native } {
+        let empty = blake3([])?
+        assert empty.len() == BLAKE3_LENGTH
+
+        // A longer output extends the same hash, and a zero-length output is empty.
+        let long = blake3_len([], 64)?
+        assert long.len() == 64
+        assert to_hex(long[..32].to_vec()) == to_hex(empty)
+        assert blake3_len([], 0)?.len() == 0
+
+        // Key derivation fills the requested length and changes with the context.
+        let derived = blake3_derive_key_len("context one", std.bytes.of_str("input"), 48)?
+        assert derived.len() == 48
+        assert to_hex(derived[..32].to_vec()) == to_hex(blake3_derive_key("context one", std.bytes.of_str("input"))?)
+        assert derived != blake3_derive_key_len("context two", std.bytes.of_str("input"), 48)?
+    }
+}
+
+test "HMAC key and message boundaries, HKDF limits, scrypt limits" {
+    provide { Native } {
+        // RFC 4231 cases 1, 3 and 6, plus an empty message.
+        assert to_hex(hmac_sha256(Vec.filled(20, 0x0bu8), std.bytes.of_str("Hi There"))?) ==
+            "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
+        assert to_hex(hmac_sha256(Vec.filled(20, 0xaau8), Vec.filled(50, 0xddu8))?) ==
+            "773ea91e36800e46854db8ebd09181a72959098b3ef8c122d9635514ced565fe"
+        assert to_hex(hmac_sha256(Vec.filled(131, 0xaau8), std.bytes.of_str("Test Using Larger Than Block-Size Key - Hash Key First"))?) ==
+            "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"
+        assert to_hex(hmac_sha256(std.bytes.of_str("key"), [])?) ==
+            "5d5d139563c95b5967b9bd9a8c9b233a9dedb45072794cd232dc1b74832607d0"
+        assert to_hex(hmac_sha256(std.bytes.of_str("key"), std.bytes.of_str("abc"))?) ==
+            "9c196e32dc0175f86f4b1cb89289d6619de6bee699e4c378e68309ed97a1a6ab"
+
+        // RFC 2202 case 4, an empty message, and an empty key refusal.
+        assert to_hex(hmac_sha1(counter_bytes(25), Vec.filled(50, 0xcdu8))?) ==
+            "4c9007f4026250c6bc8414f9bf50c86c2d7235da"
+        assert to_hex(hmac_sha1(std.bytes.of_str("key"), [])?) == "f42bb0eeb018ebbd4597ae7213711ec60760843f"
+        assert (try hmac_sha256([], [1u8])) is .Err(.InvalidInput)
+        assert hmac_sha256(Vec.filled(100, 0x11u8), [1u8])?.len() == SHA256_LENGTH
+
+        // HKDF takes a salt of zero length and rejects an empty secret or a length over 255 blocks.
+        let ikm = std.enc.hex_decode_vec("0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b")?
+        let info = std.enc.hex_decode_vec("f0f1f2f3f4f5f6f7f8f9")?
+        assert to_hex(hkdf_sha256([], ikm, info, 42)?) ==
+            "abbafb13f5c1bc489d4203135817956dd521b39e3bd61d1cc85cef884d1f8e2e2ca9c19f23df620dd394"
+        assert (try hkdf_sha256([], [], [], 32)) is .Err(.InvalidInput)
+        assert (try hkdf_sha256([], ikm, [], 0)) is .Err(.InvalidInput)
+        assert hkdf_sha256([], ikm, [], 255 * SHA256_LENGTH)?.len() == 255 * SHA256_LENGTH
+        assert (try hkdf_sha256([], ikm, [], 255 * SHA256_LENGTH + 1)) is .Err(.InvalidInput)
+
+        // scrypt accepts each bound and refuses a multiplier or length outside it.
+        assert scrypt(std.bytes.of_str("x"), std.bytes.of_str("x"), 1, 8, 16, 16)?.len() == 16
+        assert (try scrypt(std.bytes.of_str("x"), std.bytes.of_str("x"), 4, 9, 1, 16)) is .Err(.InvalidInput)
+        assert (try scrypt(std.bytes.of_str("x"), std.bytes.of_str("x"), 4, 1, 17, 16)) is .Err(.InvalidInput)
+        assert (try scrypt(std.bytes.of_str("x"), std.bytes.of_str("x"), 4, 1, 1, 0)) is .Err(.InvalidInput)
+    }
+}
+
+test "AEAD empty, large and cross-key inputs" {
+    provide { Native } {
+        let key = std.enc.hex_decode_vec("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")?
+        let key128 = key[..16].to_vec()
+        let nonce = std.enc.hex_decode_vec("000102030405060708090a0b")?
+        let nonce24 = std.enc.hex_decode_vec("404142434445464748494a4b4c4d4e4f5051525354555657")?
+
+        // A large message with no associated data round-trips for every cipher.
+        let big = pattern(4096)
+        for cipher in [Aead.ChaCha20Poly1305, Aead.Aes256Gcm, Aead.XChaCha20Poly1305, Aead.Aes128Gcm] {
+            let k = if cipher == .Aes128Gcm { key128 } else { key }
+            let n = if cipher == .XChaCha20Poly1305 { nonce24 } else { nonce }
+            assert cipher.key_length() == k.len()
+            assert cipher.nonce_length() == n.len()
+            let sealed = cipher.seal(k, n, [], big)?
+            assert sealed.len() == big.len() + AEAD_TAG_LENGTH
+            assert cipher.open(k, n, [], sealed)? == big
+        }
+
+        // Associated data is authenticated even when the message is empty.
+        let tag_only = Aead.Aes128Gcm.seal(key128, nonce, std.bytes.of_str("ad"), [])?
+        assert tag_only.len() == AEAD_TAG_LENGTH
+        assert (try Aead.Aes128Gcm.open(key128, nonce, std.bytes.of_str("ae"), tag_only)) is .Err(.Refused)
+
+        // A cipher refuses another cipher's key length and too short a sealed value.
+        assert (try Aead.ChaCha20Poly1305.seal(key128, nonce, [], big)) is .Err(.InvalidInput)
+        assert (try Aead.XChaCha20Poly1305.seal(key, nonce, [], big)) is .Err(.InvalidInput)
+        assert (try Aead.Aes256Gcm.open(key, nonce, [], tag_only[..15])) is .Err(.InvalidInput)
+        assert (try Aead.XChaCha20Poly1305.open(key, nonce24, [], tag_only)) is .Err(.Refused)
+
+        // HChaCha20 checks both input lengths.
+        assert hchacha20(key, nonce24[..16].to_vec())?.len() == KEY_LENGTH
+        assert (try hchacha20(key, nonce)) is .Err(.InvalidInput)
+        assert (try hchacha20(key128, nonce24[..16].to_vec())) is .Err(.InvalidInput)
+
+        // AES-256 block accepts a single block only.
+        let short = pattern(15)
+        assert (try aes256_block_encrypt(key, mut short[..])) is .Err(.InvalidInput)
+        let sixteen = pattern(16)
+        assert (try aes256_block_decrypt(key128, mut sixteen[..])) is .Err(.InvalidInput)
+        let block = pattern(16)
+        let before = block.clone()
+        aes256_block_encrypt(key, mut block[..])?
+        aes256_block_decrypt(key, mut block[..])?
+        assert block == before
+    }
+}
+
+test "key and scalar bounds, and Shamir share counts" {
+    provide { Native } {
+        let seed = std.enc.hex_decode_vec("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")?
+        let pk = ed25519_public(seed)?
+
+        // Every key function refuses a wrong key length.
+        assert (try ed25519_public(seed[..31].to_vec())) is .Err(.InvalidInput)
+        assert (try ed25519_sign(seed[..16].to_vec(), [])) is .Err(.InvalidInput)
+        assert (try ed25519_verify(pk[..16].to_vec(), [], Vec.filled(64, 0u8))) is .Err(.InvalidInput)
+        assert (try ed25519_verify(pk, [], Vec.filled(63, 0u8))) is .Err(.InvalidInput)
+        assert (try ed25519_to_x25519(seed[..1].to_vec())) is .Err(.InvalidInput)
+        assert (try x25519_public(seed[..1].to_vec())) is .Err(.InvalidInput)
+        assert (try x25519_shared(seed, seed[..1].to_vec())) is .Err(.InvalidInput)
+
+        // Signing is deterministic and a changed message fails verification.
+        let sig = ed25519_sign(seed, std.bytes.of_str("edge"))?
+        assert sig == ed25519_sign(seed, std.bytes.of_str("edge"))?
+        assert (try ed25519_verify(pk, std.bytes.of_str("edgE"), sig)) is .Err(.Refused)
+
+        // Scalars outside the group order are refused, and zero is a valid reduced scalar.
+        assert (try scalar_check(Vec.filled(32, 0u8))) is .Ok(_)
+        assert (try scalar_check(pattern(31))) is .Err(.Refused)
+        let order = std.enc.hex_decode_vec("edd3f55c1a631258d69cf7a2def9de1400000000000000000000000000000010")?
+        assert (try scalar_check(order)) is .Err(.Refused)
+
+        // Shamir needs more shares than the threshold and whole 32-byte shares.
+        let secret = scalar_random()?
+        assert (try shamir_split(secret, 4, 4)) is .Err(.InvalidInput)
+        assert (try shamir_split(secret[..31].to_vec(), 1, 3)) is .Err(.InvalidInput)
+        assert (try shamir_recover([], [])) is .Err(.InvalidInput)
+
+        // Any threshold subset recovers the secret, and a zero ID is refused.
+        let shares = shamir_split(secret, 2, 5)?
+        assert shares.len() == 5 * SCALAR_LENGTH
+        let ids: Vec<u8> = []
+        let vals: Vec<u8> = []
+        for idx in [2u8, 4u8, 5u8] {
+            let id = Vec.filled(32, 0u8)
+            id[0] = idx
+            ids.append_copy(id)
+            let start = (idx.to_u64() - 1) * SCALAR_LENGTH
+            vals.append_copy(shares[start..start + SCALAR_LENGTH].to_vec())
+        }
+        assert shamir_recover(ids, vals)? == secret
+        let zero_ids = ids.clone()
+        zero_ids[0] = 0
+        assert (try shamir_recover(zero_ids, vals)) is .Err(.Refused)
     }
 }

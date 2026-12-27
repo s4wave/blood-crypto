@@ -25,8 +25,11 @@ pub fn DtlsConnection.feed(mut conn: DtlsConnection, datagram: [u8]) needs { Nat
 /// drain removes and returns the next datagram to send to the peer, or None when none is queued.
 /// Drain after every handshake, read, write, tick and shutdown, because each can queue datagrams.
 pub fn DtlsConnection.drain(mut conn: DtlsConnection) -> Option<Vec<u8>> needs { Native } fails { CryptoError } {
+    // Return nothing when the peer queue is empty.
     let pending = Native.dtls_pending(conn.handle)
     if pending == 0 { return .None }
+
+    // Copy the next datagram out of the native queue.
     let out: Vec<u8> = Vec.filled(pending, 0u8)
     check(Native.dtls_drain(conn.handle, mut out[..]))?
     .Some(out)

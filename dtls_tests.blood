@@ -252,3 +252,184 @@ test "DTLS retransmits lost flights when its timer expires" {
         assert client.export_keying_material(SRTP_EXPORT_LABEL, 60)? == server.export_keying_material(SRTP_EXPORT_LABEL, 60)?
     }
 }
+
+test "TLS certificate generation refuses bad names, seeds and lifetimes" {
+    provide { Native } {
+        let seed = random_bytes(32)?
+        assert tls_self_signed(seed, "localhost", 1)?.certificate_pem.len() > 0
+        assert tls_self_signed(seed, "a.b-c0", 3650)?.key_pem.len() > 0
+
+        // The seed must be 32 bytes and the lifetime must be between 1 and 3650 days.
+        assert (try tls_self_signed(seed[..31].to_vec(), "localhost", 1)) is .Err(.InvalidInput)
+        assert (try tls_self_signed(seed, "localhost", 0)) is .Err(.InvalidInput)
+        assert (try tls_self_signed(seed, "localhost", 3651)) is .Err(.InvalidInput)
+
+        // A host name is 1 to 253 letters, digits, dots and hyphens.
+        assert (try tls_self_signed(seed, "", 1)) is .Err(.InvalidInput)
+        assert (try tls_self_signed(seed, "bad name", 1)) is .Err(.InvalidInput)
+        assert (try tls_self_signed(seed, "bad/name", 1)) is .Err(.InvalidInput)
+        let long_name = std.text.join(Vec.filled(254, "a"), "")
+        assert (try tls_self_signed(seed, long_name, 1)) is .Err(.InvalidInput)
+
+        // ECDSA certificates share the lifetime bound.
+        assert (try ecdsa_self_signed(3651)) is .Err(.InvalidInput)
+        assert ecdsa_self_signed(3650)?.certificate_pem.len() > 0
+
+        // A fingerprint needs a certificate, and a shorter buffer cannot hold one.
+        assert (try certificate_fingerprint([])) is .Err(.InvalidInput)
+        assert (try certificate_fingerprint(std.bytes.of_str("not a certificate"))) is .Err(.InvalidInput)
+        let cert = tls_self_signed(seed, "localhost", 1)?
+        assert certificate_fingerprint(cert.certificate_pem)?.len() == SHA256_LENGTH
+    }
+}
+
+test "TLS configuration refuses missing roots and mismatched keys" {
+    provide { Native } {
+        let seed = random_bytes(32)?
+        let first = tls_self_signed(seed, "localhost", 1)?
+        let second = tls_self_signed(random_bytes(32)?, "localhost", 1)?
+
+        // A client trusts at least one root, and a server needs a key for its chain.
+        let bad_roots = try TlsClientConfig.new([])
+        match move bad_roots {
+            .Ok(cfg) => { cfg.free(); assert false }
+            .Err(e) => { assert e == .Failed }
+        }
+        let bad_pem = try TlsClientConfig.new(certificate_fingerprint(first.certificate_pem)?)
+        match move bad_pem {
+            .Ok(cfg) => { cfg.free(); assert false }
+            .Err(e) => { assert e == .Failed }
+        }
+        let no_key = try TlsServerConfig.new([], first.key_pem.clone())
+        match move no_key {
+            .Ok(cfg) => { cfg.free(); assert false }
+            .Err(e) => { assert e == .Failed }
+        }
+        let no_chain = try TlsServerConfig.new(first.certificate_pem.clone(), [])
+        match move no_chain {
+            .Ok(cfg) => { cfg.free(); assert false }
+            .Err(e) => { assert e == .Failed }
+        }
+        let mixed = try TlsServerConfig.new(first.certificate_pem.clone(), second.key_pem.clone())
+        match move mixed {
+            .Ok(cfg) => { cfg.free(); assert false }
+            .Err(e) => { assert e == .Failed }
+        }
+
+        // A valid pair still loads.
+        let server_cfg = TlsServerConfig.new(first.certificate_pem.clone(), first.key_pem.clone())?
+        server_cfg.free()
+        let client_cfg = TlsClientConfig.new(first.certificate_pem.clone())?
+        client_cfg.free()
+    }
+}
+
+test "TLS reads close only after the peer shuts down" {
+    provide { Native } {
+        let seed = random_bytes(32)?
+        let cert = tls_self_signed(seed, "localhost", 1)?
+        let server_cfg = TlsServerConfig.new(cert.certificate_pem.clone(), cert.key_pem.clone())?
+        let server = try server_cfg.accept()
+        server_cfg.free()
+        let .Ok(server) = server else { assert false; return }
+        let client_cfg = try TlsClientConfig.new(cert.certificate_pem.clone())
+        let .Ok(client_cfg) = client_cfg else { server.free(); assert false; return }
+        let client = try client_cfg.connect("localhost")
+        client_cfg.free()
+        let .Ok(client) = client else { server.free(); assert false; return }
+
+        // Run the handshake to completion.
+        let mut_done = false
+        let failed = false
+        loop (step: u64 = 0) {
+            if step >= 16 { break }
+            let .Ok(cs) = (try client.handshake()) else { failed = true; break }
+            let .Ok(to_server) = (try client.drain()) else { failed = true; break }
+            if to_server.len() > 0 && (try server.feed(to_server)) is .Err(_) { failed = true; break }
+            let .Ok(ss) = (try server.handshake()) else { failed = true; break }
+            let .Ok(to_client) = (try server.drain()) else { failed = true; break }
+            if to_client.len() > 0 && (try client.feed(to_client)) is .Err(_) { failed = true; break }
+            if cs == .Ready && ss == .Ready {
+                mut_done = true
+                break
+            }
+            continue(step + 1)
+        }
+
+        // An empty write or an empty feed is a no-op, and reads return what the peer sent.
+        let quiet = try client.write([])
+        let fed_empty = (try client.feed([])) is .Ok(_)
+        let small = try client.write(std.bytes.of_str("hi"))
+        let out = try client.drain()
+        let fed = if out is .Ok(bytes) { (try server.feed(bytes)) is .Ok(_) } else { false }
+        let first_read = try server.read(1)
+        let next_read = try server.read(64)
+
+        // Shutdown sends close_notify, which makes the next read close the stream.
+        let shut = try server.shutdown()
+        let closing = try server.drain()
+        let delivered = if closing is .Ok(bytes) { (try client.feed(bytes)) is .Ok(_) } else { false }
+        let closed = try client.read(64)
+
+        client.free()
+        server.free()
+
+        assert !failed && mut_done
+        assert quiet is .Ok(.Ready) && small is .Ok(.Ready) && fed && fed_empty
+        let .Ok((step1, one)) = first_read else { assert false; return }
+        let .Ok((step2, rest)) = next_read else { assert false; return }
+        assert step1 == .Ready && one == std.bytes.of_str("h")
+        assert step2 == .Ready && rest == std.bytes.of_str("i")
+        let shut_ok = shut is .Ok(_)
+        assert shut_ok && delivered
+        let .Ok((closed_step, closed_bytes)) = closed else { assert false; return }
+        assert closed_step == .Closed && closed_bytes.len() == 0
+    }
+}
+
+test "DTLS bounds on datagrams, buffers and exports" {
+    provide { Native } {
+        let cert = ecdsa_self_signed(1)?
+        let client = endpoint(cert, all_profiles(), true, TEST_MTU)?
+        defer DtlsConnection.free(move client)
+        let server = endpoint(cert, all_profiles(), false, TEST_MTU)?
+        defer DtlsConnection.free(move server)
+
+        // Before the handshake there is no plaintext capacity, no certificate and no exported key.
+        assert client.max_write() == 0
+        assert client.read(64)? == (.WantInput, [])
+        assert (try client.export_keying_material("", 32)) is .Err(.InvalidInput)
+        assert (try client.export_keying_material(SRTP_EXPORT_LABEL, 0)) is .Err(.InvalidInput)
+        assert (try client.peer_certificate()) is .Err(.Failed)
+
+        // Before the handshake, a write reports that it needs the peer rather than checking its length.
+        assert client.write([])? == .WantInput
+
+        // A datagram over 65535 bytes is refused, and an empty feed is accepted. A separate
+        // connection takes the load so the handshake below starts with an empty queue.
+        let scratch = endpoint(cert, [], true, TEST_MTU)?
+        defer DtlsConnection.free(move scratch)
+        scratch.feed([])?
+        assert (try scratch.feed(Vec.filled(65536, 0u8))) is .Err(.InvalidInput)
+        scratch.feed(Vec.filled(65535, 0u8))?
+
+        // Too many offered profiles cannot form a context.
+        let five: Vec<SrtpProfile> = [.AeadAes256Gcm, .AeadAes128Gcm, .Aes128CmHmacSha1_80, .Aes128CmHmacSha1_32, .AeadAes256Gcm]
+        let config = try DtlsConfig.new(cert.certificate_pem, cert.key_pem, five)
+        match move config {
+            .Ok(ctx) => { DtlsConfig.free(move ctx); assert false }
+            .Err(e) => { assert e == .InvalidInput }
+        }
+
+        // A read with a zero buffer is refused even after the handshake.
+        let _ = connect_pair(mut client, mut server)?
+        assert client.max_write() > 0
+        assert (try server.read(0)) is .Err(.InvalidInput)
+        assert (try client.read(0)) is .Err(.InvalidInput)
+
+        // The export refuses an empty label and an empty length after the handshake.
+        assert client.export_keying_material(SRTP_EXPORT_LABEL, 1)?.len() == 1
+        assert (try client.export_keying_material("", 32)) is .Err(.InvalidInput)
+        assert (try client.export_keying_material(SRTP_EXPORT_LABEL, 0)) is .Err(.InvalidInput)
+    }
+}
