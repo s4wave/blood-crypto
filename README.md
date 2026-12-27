@@ -24,8 +24,8 @@ priority order:
    XChaCha20-Poly1305, AES-256-GCM (when hardware-accelerated), and
    constant-time Ristretto255 scalar / Shamir secret sharing
 2. **rustls** (`rustls-ffi`) — memory-buffered TLS 1.3
-3. **BoringSSL** — fallback for all primitives, SHA-1, AES-256-ECB, X.509
-   certificate generation, and TLS 1.3
+3. **BoringSSL** — fallback for all primitives, SHA-1, HMAC-SHA1, AES-128-CTR,
+   AES-128-GCM, AES-256-ECB, X.509 certificate generation, and TLS 1.3
 4. **OpenSSL 3 / 4** — fallback for all primitives, TLS 1.3, and OpenSSL 3.5+
    memory-buffered QUIC over mutual TLS 1.3
 5. **Web Crypto API (`wasm32-unknown-unknown`)** — browser and Node WebAssembly
@@ -45,6 +45,8 @@ Features:
   `dlopen` / `LoadLibraryA` without vendor headers or link flags
 - **Memory-Buffered TLS 1.3 & QUIC**: No socket I/O inside the FFI layer;
   callers feed and drain encrypted bytes or datagrams cleanly
+- **SRTP and STUN Primitives**: AES-128-CM (RFC 3711), AEAD-AES-128-GCM and
+  AEAD-AES-256-GCM (RFC 7714), and HMAC-SHA1, tested against the RFC vectors
 - **Streaming SHA-256 with Snapshots**: Supports both consuming `finish()` and
   non-destructive `snapshot()` across all crypto backends
 - **Browser / WASM Support**: Compiles cleanly to `wasm32-unknown-unknown`
@@ -159,7 +161,7 @@ Every FFI symbol lives under `native/` and is compiled directly by Blood's C
 toolchain with `-std=c11 -O2 -Wall -Wextra`:
 
 - `native/load.c` — one-time thread-safe backend discovery (`bc_available_backends`, `bc_backend_for`)
-- `native/crypto.c` — random bytes, cleansing, constant-time compare, digests, HMAC, HKDF, scrypt, Ed25519, X25519, AEAD, HChaCha20, AES-256 block
+- `native/crypto.c` — random bytes, cleansing, constant-time compare, digests, HMAC, HKDF, scrypt, Ed25519, X25519, AEAD, HChaCha20, AES-128-CTR, AES-256 block
 - `native/field.c` — Ristretto255 scalar field arithmetic, Shamir secret sharing, and BIGNUM Ed25519-to-X25519 fallback
 - `native/tls.c` — memory-buffered TLS 1.3 (`rustls` -> `BoringSSL` -> `OpenSSL`) and Ed25519 self-signed X.509 generation
 - `native/quic.c` — memory-buffered mutual TLS 1.3 QUIC (`OpenSSL 3.5+`)

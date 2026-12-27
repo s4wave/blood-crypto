@@ -71,6 +71,12 @@ pub enum Capability {
     Tls
     /// Quic is memory-buffered QUIC over mutual TLS 1.3.
     Quic
+    /// HmacSha1 is HMAC-SHA1.
+    HmacSha1
+    /// Aes128Ctr is AES-128 in counter mode.
+    Aes128Ctr
+    /// Aes128Gcm is AES-128-GCM AEAD.
+    Aes128Gcm
 }
 
 /// Native lists the C FFI symbols exported by blood_crypto.
@@ -124,6 +130,9 @@ pub shareable extern service Native {
     /// hmac_sha256 computes a 32-byte HMAC-SHA256 authentication tag.
     priv fn hmac_sha256(key: [u8], data: [u8], mut out: [u8]) -> i32 = "bc_hmac_sha256"
 
+    /// hmac_sha1 computes a 20-byte HMAC-SHA1 authentication tag.
+    priv fn hmac_sha1(key: [u8], data: [u8], mut out: [u8]) -> i32 = "bc_hmac_sha1"
+
     /// hkdf_sha256 derives key material with RFC 5869 HKDF-SHA256.
     priv fn hkdf_sha256(salt: [u8], ikm: [u8], info: [u8], mut out: [u8]) -> i32 = "bc_hkdf_sha256"
 
@@ -156,6 +165,9 @@ pub shareable extern service Native {
 
     /// aead_open verifies the 16-byte tag and decrypts sealed.
     priv fn aead_open(kind: u32, key: [u8], nonce: [u8], associated: [u8], sealed: [u8], mut out: [u8]) -> i32 = "bc_aead_open"
+
+    /// aes128_ctr applies the AES-128 counter mode keystream to data in place.
+    priv fn aes128_ctr(key: [u8], counter: [u8], mut data: [u8]) -> i32 = "bc_aes128_ctr"
 
     /// aes256_block encrypts or decrypts one 16-byte block in place.
     priv fn aes256_block(encrypt: u32, key: [u8], mut block: [u8]) -> i32 = "bc_aes256_block"
@@ -340,6 +352,9 @@ priv fn capability_id(cap: Capability) -> u32 {
         .Shamir => 14
         .Tls => 15
         .Quic => 16
+        .HmacSha1 => 17
+        .Aes128Ctr => 18
+        .Aes128Gcm => 19
     }
 }
 

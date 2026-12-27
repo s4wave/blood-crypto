@@ -71,6 +71,14 @@ pub fn hmac_sha256(key: [u8], data: [u8]) -> Vec<u8> needs { Native } fails { Cr
     out
 }
 
+/// hmac_sha1 returns the 20-byte HMAC-SHA1 authentication code of data under key.
+/// Use it only where a protocol requires it, such as STUN MESSAGE-INTEGRITY and SRTP.
+pub fn hmac_sha1(key: [u8], data: [u8]) -> Vec<u8> needs { Native } fails { CryptoError } {
+    let out: Vec<u8> = Vec.filled(SHA1_LENGTH, 0u8)
+    check(Native.hmac_sha1(key, data, mut out[..]))?
+    out
+}
+
 /// hkdf_sha256 derives length bytes using RFC 5869 HKDF-SHA256 with optional salt and info.
 pub fn hkdf_sha256(salt: [u8], ikm: [u8], info: [u8], length: u64) -> Vec<u8> needs { Native } fails { CryptoError } {
     let out: Vec<u8> = Vec.filled(length, 0u8)

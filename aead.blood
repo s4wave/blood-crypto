@@ -1,6 +1,6 @@
 namespace blood_crypto
 
-/// AEAD_NONCE_LENGTH is the 12-byte nonce length for ChaCha20-Poly1305 and AES-256-GCM.
+/// AEAD_NONCE_LENGTH is the 12-byte nonce length for ChaCha20-Poly1305 and AES-GCM.
 pub const AEAD_NONCE_LENGTH: u64 = 12
 
 /// XAEAD_NONCE_LENGTH is the 24-byte nonce length for XChaCha20-Poly1305.
@@ -8,6 +8,9 @@ pub const XAEAD_NONCE_LENGTH: u64 = 24
 
 /// AEAD_TAG_LENGTH is the 16-byte authentication tag length.
 pub const AEAD_TAG_LENGTH: u64 = 16
+
+/// AES128_KEY_LENGTH is the 16-byte AES-128 key length.
+pub const AES128_KEY_LENGTH: u64 = 16
 
 /// AES_BLOCK_LENGTH is the 16-byte AES block length.
 pub const AES_BLOCK_LENGTH: u64 = 16
@@ -24,6 +27,8 @@ pub enum Aead {
     Aes256Gcm
     /// XChaCha20Poly1305 is XChaCha20-Poly1305 with a 24-byte nonce.
     XChaCha20Poly1305
+    /// Aes128Gcm is AES-128-GCM with a 16-byte key and 12-byte nonce.
+    Aes128Gcm
 }
 
 /// kind returns the numeric AEAD identifier expected by Native.
@@ -32,6 +37,15 @@ priv fn Aead.kind(cipher: Aead) -> u32 {
         .ChaCha20Poly1305 => 1
         .Aes256Gcm => 2
         .XChaCha20Poly1305 => 3
+        .Aes128Gcm => 4
+    }
+}
+
+/// key_length returns the required key length in bytes for cipher.
+pub fn Aead.key_length(cipher: Aead) -> u64 {
+    match cipher {
+        .Aes128Gcm => AES128_KEY_LENGTH
+        .ChaCha20Poly1305 | .Aes256Gcm | .XChaCha20Poly1305 => KEY_LENGTH
     }
 }
 
@@ -39,7 +53,7 @@ priv fn Aead.kind(cipher: Aead) -> u32 {
 pub fn Aead.nonce_length(cipher: Aead) -> u64 {
     match cipher {
         .XChaCha20Poly1305 => XAEAD_NONCE_LENGTH
-        .ChaCha20Poly1305 | .Aes256Gcm => AEAD_NONCE_LENGTH
+        .ChaCha20Poly1305 | .Aes256Gcm | .Aes128Gcm => AEAD_NONCE_LENGTH
     }
 }
 
@@ -63,6 +77,13 @@ pub fn hchacha20(key: [u8], nonce: [u8]) -> Vec<u8> needs { Native } fails { Cry
     let out: Vec<u8> = Vec.filled(KEY_LENGTH, 0u8)
     check(Native.hchacha20(key, nonce, mut out[..]))?
     out
+}
+
+/// aes128_ctr encrypts or decrypts data in place with AES-128 in counter mode.
+/// counter is the initial 16-byte big-endian counter block, which is the SRTP AES-CM IV of RFC 3711.
+/// It does not authenticate data, and no counter block may repeat under one key.
+pub fn aes128_ctr(key: [u8], counter: [u8], mut data: [u8]) needs { Native } fails { CryptoError } {
+    check(Native.aes128_ctr(key, counter, mut data))?
 }
 
 /// aes256_block_encrypt encrypts one 16-byte block in place under a 32-byte key.

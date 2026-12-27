@@ -397,6 +397,9 @@ uint32_t bc_backend_for(uint32_t cap) {
       return BC_BACKEND_NONE;
 
     case BC_CAP_SHA1:
+    case BC_CAP_HMAC_SHA1:
+    case BC_CAP_AES128_CTR:
+    case BC_CAP_AES128_GCM:
     case BC_CAP_AES256_BLOCK:
       if (b != NULL) return BC_BACKEND_BORINGSSL;
       if (o != NULL) return BC_BACKEND_OPENSSL;

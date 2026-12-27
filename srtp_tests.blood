@@ -1,0 +1,129 @@
+namespace blood_crypto
+
+/// unhex decodes a hexadecimal test vector.
+priv fn unhex(text: str) -> Vec<u8> fails { std.Malformed } { std.enc.hex_decode_vec(text)? }
+
+/// flip returns a copy of bytes with the lowest bit at index inverted.
+priv fn flip(bytes: [u8], index: u64) -> Vec<u8> {
+    let copy = bytes.to_vec()
+    copy[index] = copy[index] ^ 1u8
+    copy
+}
+
+test "HMAC-SHA1 (RFC 2202)" {
+    provide { Native } {
+        // Test cases 1, 2, 3 and 6. Case 6 has a key longer than one SHA-1 block.
+        assert to_hex(hmac_sha1(Vec.filled(20, 0x0bu8), std.bytes.of_str("Hi There"))?) == "b617318655057264e28bc0b6fb378c8ef146be00"
+        assert to_hex(hmac_sha1(std.bytes.of_str("Jefe"), std.bytes.of_str("what do ya want for nothing?"))?) ==
+            "effcdf6ae5eb2fa2d27416d5f184df9c259a7c79"
+        assert to_hex(hmac_sha1(Vec.filled(20, 0xaau8), Vec.filled(50, 0xddu8))?) == "125d7342b9ac11cd91a39af48aa17b4f63f175d3"
+        assert to_hex(hmac_sha1(Vec.filled(80, 0xaau8), std.bytes.of_str("Test Using Larger Than Block-Size Key - Hash Key First"))?) ==
+            "aa4ae5e15272d00e95705637ce8a3b55ed402112"
+
+        // An empty message is valid and an empty key is not.
+        assert hmac_sha1([1u8], [])?.len() == SHA1_LENGTH
+        assert (try hmac_sha1([], [1u8])) is .Err(.InvalidInput)
+    }
+}
+
+test "AES-128-CM keystream and key derivation (RFC 3711 Appendix B)" {
+    provide { Native } {
+        // Appendix B.2. Encrypting zeros exposes the keystream.
+        let stream = Vec.filled(48, 0u8)
+        aes128_ctr(unhex("2b7e151628aed2a6abf7158809cf4f3c")?, unhex("f0f1f2f3f4f5f6f7f8f9fafbfcfd0000")?, mut stream[..])?
+        assert to_hex(stream) == "e03ead0935c95e80e166b16dd92b4eb4d23513162b02d0f72a43a2fe4a5f97ab41e95b3bb0a2e8dd477901e4fca894c0"
+
+        // Appendix B.3. Labels 0, 1 and 2 at byte 7 derive the cipher key, auth key and salt.
+        let master = unhex("e1f97a0d3e018be0d64fa32c06de4139")?
+        let cipher_key = Vec.filled(16, 0u8)
+        aes128_ctr(master, unhex("0ec675ad498afeebb6960b3aabe60000")?, mut cipher_key[..])?
+        assert to_hex(cipher_key) == "c61e7a93744f39ee10734afe3ff7a087"
+        let auth_key = Vec.filled(20, 0u8)
+        aes128_ctr(master, unhex("0ec675ad498afeeab6960b3aabe60000")?, mut auth_key[..])?
+        assert to_hex(auth_key) == "cebe321f6ff7716b6fd4ab49af256a156d38baa4"
+        let salt = Vec.filled(14, 0u8)
+        aes128_ctr(master, unhex("0ec675ad498afee9b6960b3aabe60000")?, mut salt[..])?
+        assert to_hex(salt) == "30cbbc08863d8c85d49db34a9ae1"
+    }
+}
+
+test "AES-128-CTR (NIST SP 800-38A F.5.1)" {
+    provide { Native } {
+        // The counter carries out of its low byte between the first two blocks.
+        let key = unhex("2b7e151628aed2a6abf7158809cf4f3c")?
+        let counter = unhex("f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff")?
+        let plain = unhex("6bc1bee22e409f96e93d7e117393172aae2d8a571e03ac9c9eb76fac45af8e5130c81c46a35ce411e5fbc1191a0a52eff69f2445df4f9b17ad2b417be66c3710")?
+        let data = plain.clone()
+        aes128_ctr(key, counter, mut data[..])?
+        assert to_hex(data) ==
+            "874d6191b620e3261bef6864990db6ce9806f66b7970fdff8617187bb9fffdff5ae4df3edbd5d35e5b4f09020db03eab1e031dda2fbe03d1792170a0f3009cee"
+
+        // The same call decrypts, and it accepts an empty buffer.
+        aes128_ctr(key, counter, mut data[..])?
+        assert data == plain
+        let empty: Vec<u8> = []
+        aes128_ctr(key, counter, mut empty[..])?
+
+        // Wrong key and counter lengths leave data unchanged.
+        assert (try aes128_ctr(Vec.filled(32, 0u8), counter, mut data[..])) is .Err(.InvalidInput)
+        assert (try aes128_ctr(key, counter[..12], mut data[..])) is .Err(.InvalidInput)
+        assert data == plain
+    }
+}
+
+test "AES-GCM for SRTP (RFC 7714 Section 16)" {
+    provide { Native } {
+        // The nonce is the SRTP salt XOR the SSRC, rollover counter and sequence number.
+        let nonce = unhex("51753c6580c2726f20718414")?
+        let header = unhex("8040f17b8041f8d35501a0b2")?
+        let payload = unhex("47616c6c696120657374206f6d6e69732064697669736120696e207061727465732074726573")?
+        let key128 = unhex("000102030405060708090a0b0c0d0e0f")?
+        let key256 = unhex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")?
+
+        // Sections 16.1.1 and 16.2.1 encrypt the payload and authenticate the header.
+        let sealed128 = Aead.Aes128Gcm.seal(key128, nonce, header, payload)?
+        assert to_hex(sealed128) ==
+            "f24de3a3fb34de6cacba861c9d7e4bcabe633bd50d294e6f42a5f47a51c7d19b36de3adf8833899d7f27beb16a9152cf765ee4390cce"
+        assert Aead.Aes128Gcm.open(key128, nonce, header, sealed128)? == payload
+        let sealed256 = Aead.Aes256Gcm.seal(key256, nonce, header, payload)?
+        assert to_hex(sealed256) ==
+            "32b1de78a822fe12ef9f78fa332e33aab18012389a58e2f3b50b2a0276ffae0f1ba63799b87b7aa3db36dfffd6b0f9bb7878d7a76c13"
+        assert Aead.Aes256Gcm.open(key256, nonce, header, sealed256)? == payload
+
+        // Authentication without encryption seals an empty message over the whole packet.
+        let packet = header.clone()
+        packet.append_copy(payload)
+        assert to_hex(Aead.Aes128Gcm.seal(key128, nonce, packet, [])?) == "22493f82d2bce397e9d79e3b19aa4216"
+        assert to_hex(Aead.Aes256Gcm.seal(key256, nonce, packet, [])?) == "a866d5910f887463067ceefec45215d4"
+    }
+}
+
+test "AES-GCM (NIST SP 800-38D test cases 4 and 16) and refusals" {
+    provide { Native } {
+        let nonce = unhex("cafebabefacedbaddecaf888")?
+        let ad = unhex("feedfacedeadbeeffeedfacedeadbeefabaddad2")?
+        let plain = unhex("d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a721c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b39")?
+        let key128 = unhex("feffe9928665731c6d6a8f9467308308")?
+        let key256 = unhex("feffe9928665731c6d6a8f9467308308feffe9928665731c6d6a8f9467308308")?
+        let sealed = Aead.Aes128Gcm.seal(key128, nonce, ad, plain)?
+        assert to_hex(sealed) ==
+            "42831ec2217774244b7221b784d0d49ce3aa212f2c02a4e035c17e2329aca12e21d514b25466931c7d8f6a5aac84aa051ba30b396a0aac973d58e0915bc94fbc3221a5db94fae95ae7121a47"
+        assert to_hex(Aead.Aes256Gcm.seal(key256, nonce, ad, plain)?) ==
+            "522dc1f099567d07f47f37a32a84427d643a8cdcbfe5c0c97598a2bd2555d1aa8cb08e48590dbb3da7b08b1056828838c5f61e6393ba7a0abcc9f66276fc6ece0f4e1768cddf8853bb2d551b"
+
+        // Changing the ciphertext, tag, associated data or nonce refuses the message.
+        assert (try Aead.Aes128Gcm.open(key128, nonce, ad, flip(sealed, 0))) is .Err(.Refused)
+        assert (try Aead.Aes128Gcm.open(key128, nonce, ad, flip(sealed, sealed.len() - 1))) is .Err(.Refused)
+        assert (try Aead.Aes128Gcm.open(key128, nonce, flip(ad, 0), sealed)) is .Err(.Refused)
+        assert (try Aead.Aes128Gcm.open(key128, flip(nonce, 0), ad, sealed)) is .Err(.Refused)
+
+        // Each cipher takes only its own key length and a 12-byte nonce.
+        assert Aead.Aes128Gcm.key_length() == 16
+        assert Aead.Aes256Gcm.key_length() == 32
+        assert Aead.Aes128Gcm.nonce_length() == 12
+        assert (try Aead.Aes128Gcm.seal(key256, nonce, ad, plain)) is .Err(.InvalidInput)
+        assert (try Aead.Aes256Gcm.seal(key128, nonce, ad, plain)) is .Err(.InvalidInput)
+        assert (try Aead.Aes128Gcm.seal(key128, nonce[..8], ad, plain)) is .Err(.InvalidInput)
+        assert (try Aead.Aes128Gcm.open(key128, nonce, ad, sealed[..15])) is .Err(.InvalidInput)
+    }
+}

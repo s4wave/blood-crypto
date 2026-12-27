@@ -72,14 +72,18 @@ enum {
   BC_CAP_AES256_BLOCK = 13,
   BC_CAP_SHAMIR = 14,
   BC_CAP_TLS = 15,
-  BC_CAP_QUIC = 16
+  BC_CAP_QUIC = 16,
+  BC_CAP_HMAC_SHA1 = 17,
+  BC_CAP_AES128_CTR = 18,
+  BC_CAP_AES128_GCM = 19
 };
 
 /* AEAD algorithm identifiers. Keep in sync with aead.blood. */
 enum {
   BC_AEAD_CHACHA20_POLY1305 = 1,
   BC_AEAD_AES256_GCM = 2,
-  BC_AEAD_XCHACHA20_POLY1305 = 3
+  BC_AEAD_XCHACHA20_POLY1305 = 3,
+  BC_AEAD_AES128_GCM = 4
 };
 
 /* Digest algorithm identifiers. Keep in sync with digest.blood. */
@@ -316,6 +320,7 @@ typedef struct {
   X(int, EVP_PKEY_derive, (EVP_PKEY_CTX *, unsigned char *, size_t *))                               \
   X(unsigned char *, HMAC, (const EVP_MD *, const void *, int, const unsigned char *, size_t, unsigned char *, unsigned int *)) \
   X(int, EVP_PBE_scrypt, (const char *, size_t, const unsigned char *, size_t, uint64_t, uint64_t, uint64_t, uint64_t, unsigned char *, size_t)) \
+  X(const EVP_CIPHER *, EVP_aes_128_ctr, (void))                                                     \
   X(const EVP_CIPHER *, EVP_aes_256_ecb, (void))                                                     \
   X(const EVP_CIPHER *, EVP_aes_256_gcm, (void))                                                     \
   X(EVP_CIPHER_CTX *, EVP_CIPHER_CTX_new, (void))                                                    \
@@ -404,6 +409,7 @@ typedef struct {
 /* BoringSSL-specific crypto functions. */
 #define BC_BORINGSSL_EXTRA_FUNCTIONS(X)                                                              \
   X(int, HKDF, (uint8_t *, size_t, const EVP_MD *, const uint8_t *, size_t, const uint8_t *, size_t, const uint8_t *, size_t)) \
+  X(const EVP_AEAD *, EVP_aead_aes_128_gcm, (void))                                                  \
   X(const EVP_AEAD *, EVP_aead_aes_256_gcm, (void))                                                  \
   X(const EVP_AEAD *, EVP_aead_chacha20_poly1305, (void))                                            \
   X(const EVP_AEAD *, EVP_aead_xchacha20_poly1305, (void))                                           \
@@ -437,6 +443,7 @@ typedef struct {
   X(int, EVP_PKEY_CTX_set1_hkdf_salt, (EVP_PKEY_CTX *, const unsigned char *, int))                  \
   X(int, EVP_PKEY_CTX_set1_hkdf_key, (EVP_PKEY_CTX *, const unsigned char *, int))                   \
   X(int, EVP_PKEY_CTX_add1_hkdf_info, (EVP_PKEY_CTX *, const unsigned char *, int))                  \
+  X(const EVP_CIPHER *, EVP_aes_128_gcm, (void))                                                     \
   X(const EVP_CIPHER *, EVP_chacha20, (void))                                                        \
   X(const EVP_CIPHER *, EVP_chacha20_poly1305, (void))
 

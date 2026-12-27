@@ -11,6 +11,7 @@
 #include "../blake3/blake3.h"
 
 enum { KEY_SIZE = 32, SIGNATURE_SIZE = 64, NONCE_SIZE = 12, XNONCE_SIZE = 24, TAG_SIZE = 16, SHA256_SIZE = 32 };
+enum { AES128_KEY_SIZE = 16, AES_BLOCK_SIZE = 16, SHA1_SIZE = 20 };
 
 /* Constants from openssl/evp.h and openssl/obj_mac.h (matching BoringSSL and OpenSSL 3). */
 enum {
@@ -279,7 +280,7 @@ int bc_blake3(const uint8_t *context, size_t context_len, const uint8_t *data, s
 }
 
 /* -------------------------------------------------------------------------
- * HMAC-SHA256, HKDF-SHA256 (RFC 5869), scrypt (RFC 7914)
+ * HMAC-SHA256, HMAC-SHA1, HKDF-SHA256 (RFC 5869), scrypt (RFC 7914)
  * ------------------------------------------------------------------------- */
 static int sodium_hmac_sha256(const struct bc_sodium_api *s, const uint8_t *key, size_t key_len, const uint8_t *data,
                               size_t len, uint8_t *out) {
@@ -296,6 +297,13 @@ static int sodium_hmac_sha256(const struct bc_sodium_api *s, const uint8_t *key,
   return ok ? BC_OK : BC_ERR_FAILED;
 }
 
+static int evp_hmac(const struct bc_evp_api *e, const EVP_MD *md, const uint8_t *key, size_t key_len, const uint8_t *data,
+                    size_t len, uint8_t *out, size_t out_len) {
+  unsigned int written = 0;
+  const uint8_t *code = e->HMAC(md, key, (int)key_len, len == 0 ? (const uint8_t *)"" : data, len, out, &written);
+  return code != NULL && written == out_len ? BC_OK : BC_ERR_FAILED;
+}
+
 int bc_hmac_sha256(const uint8_t *key, size_t key_len, const uint8_t *data, size_t len, uint8_t *out, size_t out_len) {
   if (key_len == 0 || key_len > INT_MAX || out_len != SHA256_SIZE) return BC_ERR_INVALID;
   const struct bc_sodium_api *s = bc_sodium();
@@ -303,9 +311,15 @@ int bc_hmac_sha256(const uint8_t *key, size_t key_len, const uint8_t *data, size
 
   const struct bc_evp_api *e = bc_evp_any();
   if (e == NULL) return BC_ERR_UNAVAILABLE;
-  unsigned int written = 0;
-  const uint8_t *code = e->HMAC(e->EVP_sha256(), key, (int)key_len, len == 0 ? (const uint8_t *)"" : data, len, out, &written);
-  return code != NULL && written == SHA256_SIZE ? BC_OK : BC_ERR_FAILED;
+  return evp_hmac(e, e->EVP_sha256(), key, key_len, data, len, out, out_len);
+}
+
+/* libsodium has no HMAC-SHA1, so dispatch starts at BoringSSL. */
+int bc_hmac_sha1(const uint8_t *key, size_t key_len, const uint8_t *data, size_t len, uint8_t *out, size_t out_len) {
+  if (key_len == 0 || key_len > INT_MAX || out_len != SHA1_SIZE) return BC_ERR_INVALID;
+  const struct bc_evp_api *e = bc_evp_any();
+  if (e == NULL) return BC_ERR_UNAVAILABLE;
+  return evp_hmac(e, e->EVP_sha1(), key, key_len, data, len, out, out_len);
 }
 
 int bc_hkdf_sha256(const uint8_t *salt, size_t salt_len, const uint8_t *ikm, size_t ikm_len, const uint8_t *info,
@@ -539,7 +553,7 @@ int bc_x25519_shared(const uint8_t *key, size_t key_len, const uint8_t *peer, si
 }
 
 /* -------------------------------------------------------------------------
- * HChaCha20, AEAD (ChaCha20-Poly1305, AES-256-GCM, XChaCha20-Poly1305), AES-256 block
+ * HChaCha20, AEAD (ChaCha20-Poly1305, AES-128/256-GCM, XChaCha20-Poly1305), AES-128-CTR, AES-256 block
  * ------------------------------------------------------------------------- */
 static uint32_t load32(const uint8_t *p) {
   return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
@@ -581,10 +595,40 @@ int bc_hchacha20(const uint8_t *key, size_t key_len, const uint8_t *nonce, size_
   return ok ? BC_OK : BC_ERR_FAILED;
 }
 
+/* aead_key_size returns the key length for kind, or 0 when kind is unknown. */
+static size_t aead_key_size(uint32_t kind) {
+  switch (kind) {
+    case BC_AEAD_AES128_GCM: return AES128_KEY_SIZE;
+    case BC_AEAD_CHACHA20_POLY1305:
+    case BC_AEAD_AES256_GCM:
+    case BC_AEAD_XCHACHA20_POLY1305: return KEY_SIZE;
+    default: return 0;
+  }
+}
+
+/* OpenSSL has no XChaCha20-Poly1305, so its callers compose that kind and never pass it here. */
+static const EVP_CIPHER *openssl_aead(const struct bc_evp_api *e, uint32_t kind) {
+  switch (kind) {
+    case BC_AEAD_CHACHA20_POLY1305: return e->EVP_chacha20_poly1305();
+    case BC_AEAD_AES128_GCM: return e->EVP_aes_128_gcm();
+    case BC_AEAD_AES256_GCM: return e->EVP_aes_256_gcm();
+    default: return NULL;
+  }
+}
+
+static const EVP_AEAD *boringssl_aead(const struct bc_evp_api *e, uint32_t kind) {
+  switch (kind) {
+    case BC_AEAD_CHACHA20_POLY1305: return e->EVP_aead_chacha20_poly1305();
+    case BC_AEAD_AES128_GCM: return e->EVP_aead_aes_128_gcm();
+    case BC_AEAD_AES256_GCM: return e->EVP_aead_aes_256_gcm();
+    default: return e->EVP_aead_xchacha20_poly1305();
+  }
+}
+
 static int evp_aead_seal_openssl(const struct bc_evp_api *e, uint32_t kind, const uint8_t *key, const uint8_t *nonce,
                                  const uint8_t *ad, size_t ad_len, const uint8_t *in, size_t in_len, uint8_t *out,
                                  size_t out_len) {
-  const EVP_CIPHER *cipher = kind == BC_AEAD_CHACHA20_POLY1305 ? e->EVP_chacha20_poly1305() : e->EVP_aes_256_gcm();
+  const EVP_CIPHER *cipher = openssl_aead(e, kind);
   if (cipher == NULL) return BC_ERR_INVALID;
   e->ERR_clear_error();
   EVP_CIPHER_CTX *ctx = e->EVP_CIPHER_CTX_new();
@@ -605,7 +649,7 @@ static int evp_aead_open_openssl(const struct bc_evp_api *e, uint32_t kind, cons
                                  const uint8_t *ad, size_t ad_len, const uint8_t *in, size_t in_len, uint8_t *out,
                                  size_t out_len) {
   (void)in_len;
-  const EVP_CIPHER *cipher = kind == BC_AEAD_CHACHA20_POLY1305 ? e->EVP_chacha20_poly1305() : e->EVP_aes_256_gcm();
+  const EVP_CIPHER *cipher = openssl_aead(e, kind);
   if (cipher == NULL) return BC_ERR_INVALID;
   e->ERR_clear_error();
   EVP_CIPHER_CTX *ctx = e->EVP_CIPHER_CTX_new();
@@ -629,8 +673,8 @@ static int evp_aead_open_openssl(const struct bc_evp_api *e, uint32_t kind, cons
 int bc_aead_seal(uint32_t kind, const uint8_t *key, size_t key_len, const uint8_t *nonce, size_t nonce_len, const uint8_t *ad,
                  size_t ad_len, const uint8_t *in, size_t in_len, uint8_t *out, size_t out_len) {
   size_t need_nonce = kind == BC_AEAD_XCHACHA20_POLY1305 ? XNONCE_SIZE : NONCE_SIZE;
-  if ((kind != BC_AEAD_CHACHA20_POLY1305 && kind != BC_AEAD_AES256_GCM && kind != BC_AEAD_XCHACHA20_POLY1305) ||
-      key_len != KEY_SIZE || nonce_len != need_nonce || ad_len > INT_MAX || in_len > INT_MAX - TAG_SIZE ||
+  size_t need_key = aead_key_size(kind);
+  if (need_key == 0 || key_len != need_key || nonce_len != need_nonce || ad_len > INT_MAX || in_len > INT_MAX - TAG_SIZE ||
       out_len != in_len + TAG_SIZE)
     return BC_ERR_INVALID;
 
@@ -668,10 +712,7 @@ int bc_aead_seal(uint32_t kind, const uint8_t *key, size_t key_len, const uint8_
   const struct bc_evp_api *e = bc_evp_any();
   if (e == NULL) return BC_ERR_UNAVAILABLE;
   if (e->is_boringssl) {
-    const EVP_AEAD *aead = kind == BC_AEAD_CHACHA20_POLY1305 ? e->EVP_aead_chacha20_poly1305()
-                           : kind == BC_AEAD_AES256_GCM      ? e->EVP_aead_aes_256_gcm()
-                                                             : e->EVP_aead_xchacha20_poly1305();
-    EVP_AEAD_CTX *ctx = e->EVP_AEAD_CTX_new(aead, key, key_len, TAG_SIZE);
+    EVP_AEAD_CTX *ctx = e->EVP_AEAD_CTX_new(boringssl_aead(e, kind), key, key_len, TAG_SIZE);
     size_t written = 0;
     int ok = ctx != NULL &&
              e->EVP_AEAD_CTX_seal(ctx, out, &written, out_len, nonce, nonce_len, inp, in_len, adp, ad_len) == 1 &&
@@ -698,8 +739,8 @@ int bc_aead_seal(uint32_t kind, const uint8_t *key, size_t key_len, const uint8_
 int bc_aead_open(uint32_t kind, const uint8_t *key, size_t key_len, const uint8_t *nonce, size_t nonce_len, const uint8_t *ad,
                  size_t ad_len, const uint8_t *in, size_t in_len, uint8_t *out, size_t out_len) {
   size_t need_nonce = kind == BC_AEAD_XCHACHA20_POLY1305 ? XNONCE_SIZE : NONCE_SIZE;
-  if ((kind != BC_AEAD_CHACHA20_POLY1305 && kind != BC_AEAD_AES256_GCM && kind != BC_AEAD_XCHACHA20_POLY1305) ||
-      key_len != KEY_SIZE || nonce_len != need_nonce || ad_len > INT_MAX || in_len > INT_MAX || in_len < TAG_SIZE ||
+  size_t need_key = aead_key_size(kind);
+  if (need_key == 0 || key_len != need_key || nonce_len != need_nonce || ad_len > INT_MAX || in_len > INT_MAX || in_len < TAG_SIZE ||
       out_len != in_len - TAG_SIZE)
     return BC_ERR_INVALID;
 
@@ -738,10 +779,7 @@ int bc_aead_open(uint32_t kind, const uint8_t *key, size_t key_len, const uint8_
   const struct bc_evp_api *e = bc_evp_any();
   if (e == NULL) return BC_ERR_UNAVAILABLE;
   if (e->is_boringssl) {
-    const EVP_AEAD *aead = kind == BC_AEAD_CHACHA20_POLY1305 ? e->EVP_aead_chacha20_poly1305()
-                           : kind == BC_AEAD_AES256_GCM      ? e->EVP_aead_aes_256_gcm()
-                                                             : e->EVP_aead_xchacha20_poly1305();
-    EVP_AEAD_CTX *ctx = e->EVP_AEAD_CTX_new(aead, key, key_len, TAG_SIZE);
+    EVP_AEAD_CTX *ctx = e->EVP_AEAD_CTX_new(boringssl_aead(e, kind), key, key_len, TAG_SIZE);
     size_t written = 0;
     int ok = ctx != NULL &&
              e->EVP_AEAD_CTX_open(ctx, outp, &written, out_len, nonce, nonce_len, in, in_len, adp, ad_len) == 1 &&
@@ -763,6 +801,23 @@ int bc_aead_open(uint32_t kind, const uint8_t *key, size_t key_len, const uint8_
     return st;
   }
   return evp_aead_open_openssl(e, kind, key, nonce, ad, ad_len, in, in_len, out, out_len);
+}
+
+/* AES-CTR is its own inverse, so one call both encrypts and decrypts data in place. */
+int bc_aes128_ctr(const uint8_t *key, size_t key_len, const uint8_t *counter, size_t counter_len, uint8_t *data, size_t len) {
+  if (key_len != AES128_KEY_SIZE || counter_len != AES_BLOCK_SIZE || len > INT_MAX) return BC_ERR_INVALID;
+  const struct bc_evp_api *e = bc_evp_any();
+  if (e == NULL) return BC_ERR_UNAVAILABLE;
+  if (len == 0) return BC_OK;
+
+  e->ERR_clear_error();
+  int n = 0;
+  EVP_CIPHER_CTX *ctx = e->EVP_CIPHER_CTX_new();
+  int ok = ctx != NULL && e->EVP_CipherInit_ex(ctx, e->EVP_aes_128_ctr(), NULL, key, counter, 1) == 1 &&
+           e->EVP_CipherUpdate(ctx, data, &n, data, (int)len) == 1 && (size_t)n == len;
+  e->EVP_CIPHER_CTX_free(ctx);
+  if (!ok) e->OPENSSL_cleanse(data, len);
+  return ok ? BC_OK : BC_ERR_FAILED;
 }
 
 int bc_aes256_block(uint32_t encrypt, const uint8_t *key, size_t key_len, uint8_t *block, size_t block_len) {
