@@ -4,7 +4,7 @@
   <h3>Audited cryptography FFI bindings for Blood</h3>
 
   <p>
-    Runtime-loaded bindings to libsodium, rustls, BoringSSL, and OpenSSL with automatic priority selection and zero build-time headers.
+    Runtime-loaded bindings to libsodium, rustls, BoringSSL, OpenSSL, and browser Web Crypto (WASM/JSPI) with automatic priority selection and zero build-time headers.
   </p>
 </div>
 
@@ -28,6 +28,9 @@ priority order:
    certificate generation, and TLS 1.3
 4. **OpenSSL 3 / 4** — fallback for all primitives, TLS 1.3, and OpenSSL 3.5+
    memory-buffered QUIC over mutual TLS 1.3
+5. **Web Crypto API (`wasm32-unknown-unknown`)** — browser and Node WebAssembly
+   backend via JSPI (`crypto.getRandomValues` and `crypto.subtle` for digests,
+   HMAC, HKDF, Ed25519, X25519, and AES-256-GCM) alongside in-WASM BLAKE3 1.8.9
 
 Official **BLAKE3 1.8.9** C reference sources (CC0) are vendored directly for
 BLAKE3 hashing and `blake3_derive_key`.
@@ -44,6 +47,9 @@ Features:
   callers feed and drain encrypted bytes or datagrams cleanly
 - **Streaming SHA-256 with Snapshots**: Supports both consuming `finish()` and
   non-destructive `snapshot()` across all crypto backends
+- **Browser / WASM Support**: Compiles cleanly to `wasm32-unknown-unknown`
+  with in-WASM BLAKE3 1.8.9 and a zero-dependency Web Crypto JSPI host bridge
+  (`wasm/webcrypto.mjs`)
 - **Fail-Closed Verification**: Rejects low-order X25519 keys, unreduced
   Ristretto255 scalars, and bad AEAD tags while zeroing output buffers on error
 
