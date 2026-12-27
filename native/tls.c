@@ -612,6 +612,7 @@ int bc_ecdsa_self_signed(uint32_t days, uint8_t *cert_out, size_t cert_out_len, 
 }
 
 int bc_certificate_der(const uint8_t *pem, size_t pem_len, uint8_t *out, size_t out_len, size_t *written) {
+  *written = 0;
   const struct bc_evp_api *o = bc_openssl();
   if (o == NULL) return BC_ERR_UNAVAILABLE;
   if (pem_len == 0 || pem_len > INT_MAX) return BC_ERR_INVALID;
@@ -623,7 +624,9 @@ int bc_certificate_der(const uint8_t *pem, size_t pem_len, uint8_t *out, size_t 
   int ok = size > 0 && (size_t)size <= out_len;
   if (ok) {
     unsigned char *end = out;
-    *written = (size_t)o->i2d_X509(cert, &end);
+    int n = o->i2d_X509(cert, &end);
+    ok = n == size;
+    if (ok) *written = (size_t)n;
   }
   o->X509_free(cert);
   o->BIO_free(in);

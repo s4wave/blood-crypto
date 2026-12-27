@@ -1,3 +1,4 @@
+#ifndef __wasm__
 /* DTLS 1.2 over memory datagrams with SRTP key negotiation (OpenSSL 3 / 4).
  *
  * The caller moves datagrams, so nothing here touches a socket. Both sides
@@ -36,7 +37,7 @@ enum {
 #define OPTION_NO_RENEGOTIATION ((uint64_t)1 << 30)
 
 /* OpenSSL packs a flight through a 4096-byte buffer, so a larger MTU would split a record between datagrams. */
-enum { MIN_MTU = 256, MAX_MTU = 4096, MAX_DATAGRAM = 65535, MAX_QUEUED = 1 << 20, MAX_PROFILES = 4 };
+enum { MIN_MTU = 256, MAX_MTU = 4096, MAX_DATAGRAM = 65535, MAX_QUEUED = 1 << 20, MAX_PACKETS = 1024, MAX_PROFILES = 4 };
 
 struct datagram {
   struct datagram *next;
@@ -47,6 +48,7 @@ struct datagram {
 struct queue {
   struct datagram *head, *tail;
   size_t bytes;
+  size_t count;
 };
 
 struct bc_dtls_conn {
@@ -55,10 +57,11 @@ struct bc_dtls_conn {
   struct queue in, out;
 };
 
-/* push copies a datagram into q, or drops it like a full socket buffer once q holds MAX_QUEUED bytes. */
+/* push copies a datagram into q, or drops it like a full socket buffer once q reaches MAX_PACKETS or MAX_QUEUED bytes. */
 static void push(struct queue *q, const uint8_t *data, size_t len) {
-  if (len > MAX_QUEUED - q->bytes) return;
-  struct datagram *d = malloc(sizeof *d + len);
+  size_t cost = sizeof(struct datagram) + len;
+  if (q->count >= MAX_PACKETS || cost > MAX_QUEUED - q->bytes) return;
+  struct datagram *d = malloc(cost);
   if (d == NULL) return;
   d->next = NULL;
   d->len = len;
@@ -66,7 +69,8 @@ static void push(struct queue *q, const uint8_t *data, size_t len) {
   if (q->tail == NULL) q->head = d;
   else q->tail->next = d;
   q->tail = d;
-  q->bytes += len;
+  q->bytes += cost;
+  q->count += 1;
 }
 
 /* pop copies the head datagram into out, truncated to cap, and returns the copied length. q must not be empty. */
@@ -76,7 +80,8 @@ static size_t pop(struct queue *q, uint8_t *out, size_t cap) {
   memcpy(out, d->data, len);
   q->head = d->next;
   if (q->head == NULL) q->tail = NULL;
-  q->bytes -= d->len;
+  q->bytes -= sizeof *d + d->len;
+  q->count -= 1;
   free(d);
   return len;
 }
@@ -87,6 +92,9 @@ static void clear(struct queue *q) {
     free(q->head);
     q->head = next;
   }
+  q->tail = NULL;
+  q->bytes = 0;
+  q->count = 0;
 }
 
 /* These callbacks form a memory BIO that keeps datagram boundaries. A BIO_s_mem would join datagrams, and would
@@ -260,6 +268,7 @@ int bc_dtls_drain(struct bc_dtls_conn *conn, uint8_t *out, size_t out_len) {
 uint64_t bc_dtls_timeout(struct bc_dtls_conn *conn) {
   struct timeval wait = {0, 0};
   if (bc_openssl_dtls()->SSL_ctrl(conn->ssl, CTRL_DTLS_GET_TIMEOUT, 0, &wait) != 1) return UINT64_MAX;
+  if (wait.tv_sec < 0 || wait.tv_usec < 0) return 0;
   return (uint64_t)wait.tv_sec * 1000000 + (uint64_t)wait.tv_usec;
 }
 
@@ -317,13 +326,21 @@ int bc_dtls_export(struct bc_dtls_conn *conn, const uint8_t *label, size_t label
 }
 
 int bc_dtls_peer_certificate(struct bc_dtls_conn *conn, uint8_t *out, size_t out_len, size_t *written) {
+  *written = 0;
   const struct bc_evp_api *o = bc_openssl_dtls();
   if (!o->SSL_is_init_finished(conn->ssl)) return BC_ERR_FAILED;
+  o->ERR_clear_error();
   X509 *cert = o->SSL_get0_peer_certificate(conn->ssl);
   int size = cert == NULL ? 0 : o->i2d_X509(cert, NULL);
-  if (size <= 0 || (size_t)size > out_len) return BC_ERR_FAILED;
+  if (size <= 0 || (size_t)size > out_len) {
+    o->ERR_clear_error();
+    return BC_ERR_FAILED;
+  }
   unsigned char *end = out;
-  *written = (size_t)o->i2d_X509(cert, &end);
+  int n = o->i2d_X509(cert, &end);
+  o->ERR_clear_error();
+  if (n != size) return BC_ERR_FAILED;
+  *written = (size_t)n;
   return BC_OK;
 }
 
@@ -334,3 +351,7 @@ int bc_dtls_shutdown(struct bc_dtls_conn *conn) {
   o->ERR_clear_error();
   return result >= 0 ? BC_OK : BC_ERR_FAILED;
 }
+
+#else
+typedef int bc_native_dtls_unused;
+#endif
