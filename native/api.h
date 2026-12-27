@@ -15,9 +15,9 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#ifndef _WIN32
+#if !defined(_WIN32) && !defined(__wasm__)
 #include <sys/time.h>
-#else
+#elif defined(_WIN32)
 struct timeval {
   long tv_sec;
   long tv_usec;
@@ -41,7 +41,8 @@ enum {
   BC_BACKEND_LIBSODIUM = 1,
   BC_BACKEND_RUSTLS = 2,
   BC_BACKEND_BORINGSSL = 3,
-  BC_BACKEND_OPENSSL = 4
+  BC_BACKEND_OPENSSL = 4,
+  BC_BACKEND_WEBCRYPTO = 5
 };
 
 /* Backend availability bitmask flags. */
@@ -50,7 +51,8 @@ enum {
   BC_HAS_RUSTLS = 1u << 1,
   BC_HAS_BORINGSSL = 1u << 2,
   BC_HAS_OPENSSL = 1u << 3,
-  BC_HAS_OPENSSL_QUIC = 1u << 4
+  BC_HAS_OPENSSL_QUIC = 1u << 4,
+  BC_HAS_WEBCRYPTO = 1u << 5
 };
 
 /* Capability identifiers for bc_backend_for. Keep in sync with native.blood. */

@@ -32,6 +32,8 @@ pub enum Backend {
     BoringSsl
     /// OpenSsl is priority 4 (OpenSSL 3 / 4, and 3.5+ for QUIC).
     OpenSsl
+    /// WebCrypto is the browser / JS host Web Crypto API backend on wasm32.
+    WebCrypto
 }
 
 /// Capability identifies an algorithm family when querying backend selection.
@@ -314,6 +316,7 @@ priv fn backend_from_id(id: u32) -> Backend {
         2 => .Rustls
         3 => .BoringSsl
         4 => .OpenSsl
+        5 => .WebCrypto
         _ => .None
     }
 }
@@ -349,6 +352,7 @@ pub fn available_backends() -> Vec<Backend> needs { Native } {
     if (mask & 2u32) != 0 { found.push(.Rustls) }
     if (mask & 4u32) != 0 { found.push(.BoringSsl) }
     if (mask & 8u32) != 0 { found.push(.OpenSsl) }
+    if (mask & 32u32) != 0 { found.push(.WebCrypto) }
     found
 }
 

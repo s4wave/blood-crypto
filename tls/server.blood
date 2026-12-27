@@ -8,6 +8,7 @@ pub linear struct TlsServerConfig {
 
 /// new creates a TLS 1.3 server configuration from a PEM certificate chain and private key.
 pub fn TlsServerConfig.new(chain_pem: [u8], key_pem: [u8]) -> TlsServerConfig needs { Native } fails { CryptoError } {
+    if backend_for(.Tls) == .None { fail .Unavailable }
     let .Some(handle) = Native.tls_server_new(chain_pem, key_pem) else { fail .Failed }
     TlsServerConfig { handle }
 }

@@ -84,8 +84,12 @@ Package {
                 "native/tls.c",
                 "native/quic.c",
                 "native/blake3_dispatch.c",
+                "wasm/webcrypto.c",
                 "blake3/blake3.c",
                 "blake3/blake3_portable.c",
+            ]
+            include_dirs: [
+                "wasm/include",
             ]
             c_flags: [
                 "-std=c11",

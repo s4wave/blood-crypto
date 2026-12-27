@@ -30,6 +30,7 @@ pub linear struct TlsClientConfig {
 
 /// new creates a TLS 1.3 client configuration trusting the given PEM root certificates.
 pub fn TlsClientConfig.new(roots_pem: [u8]) -> TlsClientConfig needs { Native } fails { CryptoError } {
+    if backend_for(.Tls) == .None { fail .Unavailable }
     let .Some(handle) = Native.tls_client_new(roots_pem) else { fail .Failed }
     TlsClientConfig { handle }
 }

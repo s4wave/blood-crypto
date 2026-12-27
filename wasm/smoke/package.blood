@@ -1,0 +1,11 @@
+/// blood_crypto_wasm_smoke exercises every WebCrypto and WASM-native blood_crypto path.
+Package {
+    name: "blood_crypto_wasm_smoke"
+    deps: [
+        Dep { name: "blood_crypto", source: .Path { path: "../.." }, allow_ffi: true }
+    ]
+    caps: []
+    ffi: Ffi {
+        symbols: ["smoke_run"]
+    }
+}

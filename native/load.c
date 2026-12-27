@@ -7,6 +7,7 @@
  * Libraries are opened once per process by fixed versioned names so no build
  * requires vendor headers or link flags.
  */
+#ifndef __wasm__
 #include "api.h"
 
 #include <string.h>
@@ -415,3 +416,6 @@ uint32_t bc_backend_for(uint32_t cap) {
       return BC_BACKEND_NONE;
   }
 }
+#else
+typedef int bc_native_load_unused;
+#endif

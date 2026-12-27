@@ -4,6 +4,7 @@
  * Priority 1: libsodium constant-time crypto_core_ristretto255_scalar_*.
  * Priority 3/4: BoringSSL / OpenSSL BIGNUM arithmetic.
  */
+#ifndef __wasm__
 #include "api.h"
 
 #include <string.h>
@@ -296,3 +297,6 @@ int bc_ed25519_to_x25519_bn(const struct bc_evp_api *e, const uint8_t *key, size
   e->ERR_clear_error();
   return ok ? BC_OK : BC_ERR_REFUSED;
 }
+#else
+typedef int bc_native_field_unused;
+#endif

@@ -96,6 +96,57 @@ At run time, install at least one supported native backend:
 - **macOS (Homebrew)**: `brew install libsodium openssl@3`
 - **Debian / Ubuntu**: `apt-get install libsodium23 libssl3`
 
+## Browser / WebAssembly (`wasm32-unknown-unknown`)
+
+On `wasm32-unknown-unknown`, `blood-crypto` compiles with zero POSIX or OS
+headers:
+
+- **In-WASM (zero JS calls)**: vendored BLAKE3 1.8.9 (`blake3`,
+  `blake3_derive_key`), `cleanse`, and `constant_time_eq`.
+- **Web Crypto API via JSPI (`wasm/webcrypto.mjs`)**: `available_backends`
+  (`Backend.WebCrypto`), `random_bytes` (sync `crypto.getRandomValues`, chunked
+  at 65,536 bytes), `sha256` (one-shot, streaming `Sha256`, and value-typed
+  `Sha256State`), `sha512`, `sha1`, `hmac_sha256`, `hkdf_sha256`, `ed25519`
+  (when supported by the host, probed at init), `x25519` (when supported, with
+  low-order all-zero rejection), and `Aead.Aes256Gcm` (128-bit tag).
+- **Native-only (`CryptoError.Unavailable` / `Backend.None` on WASM)**:
+  `scrypt`, `ChaCha20Poly1305`, `XChaCha20Poly1305`, `hchacha20`,
+  `aes256_block_*`, `ed25519_to_x25519`, Ristretto255 scalars / Shamir secret
+  sharing, TLS 1.3, and QUIC.
+
+Pair `bloodCrypto()` with `bloodTasks()` from Blood's `std/rt/stask/host.mjs`:
+
+```js
+import { bloodCrypto } from './wasm/webcrypto.mjs'
+import { bloodTasks } from './host.mjs'
+
+const tasks = bloodTasks()
+const crypto = await bloodCrypto()
+const { instance } = await WebAssembly.instantiate(bytes, {
+  ...tasks.imports,
+  ...crypto.imports,
+})
+crypto.attach(instance)
+tasks.attach(instance)
+await tasks.call('my_export')
+```
+
+`bloodCrypto()` wraps async `crypto.subtle.*` imports with
+`WebAssembly.Suspending`, copies inputs before every `await`, and re-reads
+`memory.buffer` after every `await` so linear memory growth is safe.
+
+To build and verify the end-to-end WASM test suite without keeping a root
+`workspace.blood` (so `blood-crypto` remains a single-package library repo):
+
+```bash
+printf 'Workspace {\n    members: [".", "wasm/smoke"]\n}\n' > workspace.blood
+blood build blood_crypto_wasm_smoke.smoke_run --target wasm32-unknown-unknown --emit cdylib -o wasm/smoke/smoke.wasm
+rm workspace.blood
+node wasm/webcrypto_test.mjs wasm/smoke/smoke.wasm
+```
+
+On Node versions before 23, pass `--experimental-wasm-jspi` to `node`.
+
 ## Architecture
 
 Every FFI symbol lives under `native/` and is compiled directly by Blood's C
@@ -106,6 +157,9 @@ toolchain with `-std=c11 -O2 -Wall -Wextra`:
 - `native/field.c` — Ristretto255 scalar field arithmetic, Shamir secret sharing, and BIGNUM Ed25519-to-X25519 fallback
 - `native/tls.c` — memory-buffered TLS 1.3 (`rustls` -> `BoringSSL` -> `OpenSSL`) and Ed25519 self-signed X.509 generation
 - `native/quic.c` — memory-buffered mutual TLS 1.3 QUIC (`OpenSSL 3.5+`)
+- `wasm/webcrypto.c` — `wasm32` C shim with in-WASM BLAKE3/cleanse/constant-time compare and `"blood_crypto"` host imports
+- `wasm/webcrypto.mjs` — zero-dependency ES module bridging `"blood_crypto"` imports to Web Crypto via JSPI
+- `wasm/include/` — freestanding `<assert.h>` and `<string.h>` shims for `wasm32-unknown-unknown`
 - `blake3/` — unchanged upstream BLAKE3 1.8.9 C sources
 
 The Blood layer isolates all `extern service` calls in `native.blood` and

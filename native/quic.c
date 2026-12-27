@@ -2,6 +2,7 @@
  *
  * The caller moves datagrams, so nothing here touches a socket.
  */
+#ifndef __wasm__
 #include "api.h"
 
 #ifdef _WIN32
@@ -393,3 +394,6 @@ void bc_quic_reset(SSL *stream, uint64_t code) {
   (void)ok;
   o->ERR_clear_error();
 }
+#else
+typedef int bc_native_quic_unused;
+#endif

@@ -5,6 +5,7 @@
  *   2. BoringSSL
  *   3. OpenSSL 3 / 4
  */
+#ifndef __wasm__
 #include "api.h"
 
 #include <errno.h>
@@ -577,3 +578,6 @@ int bc_tls_self_signed(const uint8_t *seed, size_t seed_len, const uint8_t *name
   e->ERR_clear_error();
   return ok ? BC_OK : BC_ERR_FAILED;
 }
+#else
+typedef int bc_native_tls_unused;
+#endif

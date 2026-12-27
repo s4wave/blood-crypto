@@ -1,6 +1,7 @@
 /* Priority-dispatched cryptographic primitives:
  *   libsodium -> BoringSSL -> OpenSSL 3/4 (+ vendored BLAKE3 1.8.9).
  */
+#ifndef __wasm__
 #include "api.h"
 
 #include <limits.h>
@@ -779,3 +780,6 @@ int bc_aes256_block(uint32_t encrypt, const uint8_t *key, size_t key_len, uint8_
   e->OPENSSL_cleanse(in, sizeof in);
   return ok ? BC_OK : BC_ERR_FAILED;
 }
+#else
+typedef int bc_native_crypto_unused;
+#endif

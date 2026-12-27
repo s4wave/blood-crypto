@@ -1,0 +1,258 @@
+namespace blood_crypto_wasm_smoke
+
+/// to_hex encodes bytes as lowercase hexadecimal.
+priv fn to_hex(bytes: [u8]) -> str { std.enc.hex_str(bytes) }
+
+/// err_code maps a CryptoError to a nonzero status code for the host test harness.
+priv fn err_code(err: blood_crypto.CryptoError) -> i32 {
+    match err {
+        .Unavailable => -1
+        .InvalidInput => -2
+        .Failed => -3
+        .Refused => -4
+    }
+}
+
+/// check_backends verifies backend discovery and capability routing on WebCrypto.
+priv fn check_backends() -> i32 needs { blood_crypto.Native } {
+    // Confirm only WebCrypto is reported and QUIC is absent.
+    let backends = blood_crypto.available_backends()
+    if backends.len() != 1 || backends[0] != .WebCrypto { return 101 }
+    if blood_crypto.has_quic() { return 102 }
+
+    // Confirm WebCrypto handles its supported capabilities.
+    if blood_crypto.backend_for(.Random) != .WebCrypto { return 103 }
+    if blood_crypto.backend_for(.Sha256) != .WebCrypto { return 104 }
+    if blood_crypto.backend_for(.Sha512) != .WebCrypto { return 105 }
+    if blood_crypto.backend_for(.Sha1) != .WebCrypto { return 106 }
+    if blood_crypto.backend_for(.HmacSha256) != .WebCrypto { return 107 }
+    if blood_crypto.backend_for(.HkdfSha256) != .WebCrypto { return 108 }
+    if blood_crypto.backend_for(.Ed25519) != .WebCrypto { return 109 }
+    if blood_crypto.backend_for(.X25519) != .WebCrypto { return 110 }
+
+    // Confirm Aes256Gcm uses WebCrypto while native-only primitives report Backend.None.
+    if blood_crypto.backend_for(.Aes256Gcm) != .WebCrypto { return 111 }
+    if blood_crypto.backend_for(.Scrypt) != .None { return 112 }
+    if blood_crypto.backend_for(.ChaCha20Poly1305) != .None { return 113 }
+    if blood_crypto.backend_for(.XChaCha20Poly1305) != .None { return 114 }
+    if blood_crypto.backend_for(.Aes256Block) != .None { return 115 }
+
+    // Confirm Shamir, TLS, and QUIC report Backend.None.
+    if blood_crypto.backend_for(.Shamir) != .None { return 116 }
+    if blood_crypto.backend_for(.Tls) != .None { return 117 }
+    if blood_crypto.backend_for(.Quic) != .None { return 118 }
+    0
+}
+
+/// check_hygiene verifies CSPRNG chunking, cleansing, and constant-time equality.
+priv fn check_hygiene() -> i32 needs { blood_crypto.Native } fails { blood_crypto.CryptoError } {
+    // Compare independent random outputs and exercise the 65,536-byte chunk boundary.
+    let r1 = blood_crypto.random_bytes(32)?
+    let r2 = blood_crypto.random_bytes(32)?
+    if r1.len() != 32 || r2.len() != 32 { return 201 }
+    if blood_crypto.constant_time_eq(r1, r2) { return 202 }
+    if !blood_crypto.constant_time_eq(r1, r1.clone()) { return 203 }
+    if blood_crypto.constant_time_eq(r1, [1u8, 2u8]) { return 204 }
+    let big_rand = blood_crypto.random_bytes(70000)?
+    if big_rand.len() != 70000 { return 205 }
+
+    // Verify cleanse wipes secret memory to all zeros.
+    let secret = Vec.filled(32, 0xa5u8)
+    blood_crypto.cleanse(mut secret[..])
+    if !blood_crypto.constant_time_eq(secret, Vec.filled(32, 0u8)) { return 206 }
+    0
+}
+
+/// check_digests verifies one-shot, streaming, value-state SHA-256, SHA-1, SHA-512, and BLAKE3.
+priv fn check_digests() -> i32 needs { blood_crypto.Native } fails { blood_crypto.CryptoError } {
+    // Verify one-shot SHA-256, SHA-1, and SHA-512 RFC vectors.
+    if to_hex(blood_crypto.sha256(std.bytes.of_str("abc"))?) != "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" { return 301 }
+    if to_hex(blood_crypto.sha1(std.bytes.of_str("abc"))?) != "a9993e364706816aba3e25717850c26c9cd0d89d" { return 302 }
+    if to_hex(blood_crypto.sha512(std.bytes.of_str("abc"))?) !=
+        "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f" { return 303 }
+    if to_hex(blood_crypto.sha256([])?) != "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" { return 304 }
+
+    // Verify heap-backed streaming Sha256 with mid-stream snapshot.
+    let hasher = blood_crypto.Sha256.new()?
+    let u1 = try hasher.update(std.bytes.of_str("a"))
+    let mid = try hasher.snapshot()
+    let u2 = try hasher.update(std.bytes.of_str("bc"))
+    let full = hasher.finish()?
+
+    // Confirm both update results, snapshot digest, and final digest.
+    if !(u1 is .Ok(_)) || !(u2 is .Ok(_)) { return 310 }
+    let .Ok(mid_bytes) = mid else { return 311 }
+    if to_hex(mid_bytes) != "ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb" { return 312 }
+    if to_hex(full) != "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" { return 313 }
+
+    // Verify inline value-typed Sha256State and clone isolation.
+    let vstate = blood_crypto.sha256_state_init()?
+    blood_crypto.sha256_state_update(mut vstate[..], std.bytes.of_str("a"))?
+    let vclone = vstate.clone()
+    if to_hex(blood_crypto.sha256_state_sum(vstate)?) != "ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb" { return 320 }
+    blood_crypto.sha256_state_update(mut vstate[..], std.bytes.of_str("bc"))?
+    if to_hex(blood_crypto.sha256_state_sum(vstate)?) != "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" { return 321 }
+    if to_hex(blood_crypto.sha256_state_sum(vclone)?) != "ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb" { return 322 }
+
+    // Verify overflow rope Sha256State (> 248 bytes) and clone isolation.
+    let big_a = Vec.filled(300, 0x61u8)
+    let big_state = blood_crypto.sha256_state_init()?
+    blood_crypto.sha256_state_update(mut big_state[..], big_a[..150])?
+    let big_clone = big_state.clone()
+    blood_crypto.sha256_state_update(mut big_state[..], big_a[150..300])?
+    if to_hex(blood_crypto.sha256_state_sum(big_state)?) != to_hex(blood_crypto.sha256(big_a)?) { return 323 }
+    if to_hex(blood_crypto.sha256_state_sum(big_clone)?) != to_hex(blood_crypto.sha256(big_a[..150])?) { return 324 }
+
+    // Verify vendored BLAKE3 1.8.9 running directly in WASM.
+    if to_hex(blood_crypto.blake3([])?) != "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262" { return 330 }
+    if to_hex(blood_crypto.blake3(std.bytes.of_str("abc"))?) != "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85" { return 331 }
+    let derived = blood_crypto.blake3_derive_key("blood-crypto test context", std.bytes.of_str("input"))?
+    if derived.len() != 32 { return 332 }
+    if derived != blood_crypto.blake3_derive_key("blood-crypto test context", std.bytes.of_str("input"))? { return 333 }
+    if derived == blood_crypto.blake3_derive_key("other context", std.bytes.of_str("input"))? { return 334 }
+    0
+}
+
+/// check_mac_and_kdf verifies HMAC-SHA256 (RFC 4231) and HKDF-SHA256 (RFC 5869).
+priv fn check_mac_and_kdf() -> i32 needs { blood_crypto.Native } fails { blood_crypto.CryptoError } {
+    // Verify HMAC-SHA256 RFC 4231 Test Case 2.
+    let mac = blood_crypto.hmac_sha256(std.bytes.of_str("Jefe"), std.bytes.of_str("what do ya want for nothing?"))?
+    if to_hex(mac) != "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843" { return 401 }
+
+    // Verify HKDF-SHA256 RFC 5869 Test Cases 1 and 3.
+    let ikm = std.enc.hex_decode_vec("0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b") catch { _ => return 402 }
+    let salt = std.enc.hex_decode_vec("000102030405060708090a0b0c") catch { _ => return 403 }
+    let info = std.enc.hex_decode_vec("f0f1f2f3f4f5f6f7f8f9") catch { _ => return 404 }
+    if to_hex(blood_crypto.hkdf_sha256(salt, ikm, info, 42)?) !=
+        "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865" { return 405 }
+    if to_hex(blood_crypto.hkdf_sha256([], ikm, [], 42)?) !=
+        "8da4e775a563c18f715f802a063c5a31b8a11f5c5ee1879ec3454e5f3c738d2d9d201395faa4b61a96c8" { return 406 }
+    0
+}
+
+/// check_curves verifies Ed25519 (RFC 8032) and X25519 (RFC 7748) including rejections.
+priv fn check_curves() -> i32 needs { blood_crypto.Native } fails { blood_crypto.CryptoError } {
+    // Verify Ed25519 key derivation and signing match RFC 8032.
+    let seed = std.enc.hex_decode_vec("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60") catch { _ => return 501 }
+    let pk = blood_crypto.ed25519_public(seed)?
+    if to_hex(pk) != "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a" { return 502 }
+    let sig = blood_crypto.ed25519_sign(seed, [])?
+    if to_hex(sig) !=
+        "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b" { return 503 }
+
+    // Verify valid signature succeeds and tampered signature is refused.
+    blood_crypto.ed25519_verify(pk, [], sig)?
+    let bad_sig = sig.clone()
+    bad_sig[0] = bad_sig[0] ^ 1u8
+    if !((try blood_crypto.ed25519_verify(pk, [], bad_sig)) is .Err(.Refused)) { return 504 }
+
+    // Derive X25519 key pairs and check RFC 7748 public keys.
+    let alice_sk = std.enc.hex_decode_vec("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a") catch { _ => return 601 }
+    let bob_sk = std.enc.hex_decode_vec("5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb") catch { _ => return 602 }
+    let alice_pk = blood_crypto.x25519_public(alice_sk)?
+    let bob_pk = blood_crypto.x25519_public(bob_sk)?
+    if to_hex(alice_pk) != "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a" { return 603 }
+    if to_hex(bob_pk) != "de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f" { return 604 }
+
+    // Check shared secret agreement and low-order all-zero peer refusal.
+    let shared = blood_crypto.x25519_shared(alice_sk, bob_pk)?
+    if to_hex(shared) != "4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742" { return 605 }
+    if shared != blood_crypto.x25519_shared(bob_sk, alice_pk)? { return 606 }
+    if !((try blood_crypto.x25519_shared(alice_sk, Vec.filled(32, 0u8))) is .Err(.Refused)) { return 607 }
+    0
+}
+
+/// check_aead verifies AES-256-GCM seal/open and empty plaintext handling.
+priv fn check_aead() -> i32 needs { blood_crypto.Native } fails { blood_crypto.CryptoError } {
+    // Prepare AES-256-GCM test fixtures and seal plaintext.
+    let key = std.enc.hex_decode_vec("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f") catch { _ => return 701 }
+    let nonce12 = std.enc.hex_decode_vec("000102030405060708090a0b") catch { _ => return 702 }
+    let ad = std.bytes.of_str("associated-data")
+    let plain = std.bytes.of_str("hello blood-crypto wasm")
+    let sealed = blood_crypto.Aead.Aes256Gcm.seal(key, nonce12, ad, plain)?
+
+    // Open the sealed message and reject a tampered ciphertext.
+    if sealed.len() != plain.len() + blood_crypto.AEAD_TAG_LENGTH { return 705 }
+    if blood_crypto.Aead.Aes256Gcm.open(key, nonce12, ad, sealed)? != plain { return 706 }
+    let tampered = sealed.clone()
+    tampered[0] = tampered[0] ^ 1u8
+    if !((try blood_crypto.Aead.Aes256Gcm.open(key, nonce12, ad, tampered)) is .Err(.Refused)) { return 707 }
+
+    // Verify empty plaintext with associated data.
+    let empty_sealed = blood_crypto.Aead.Aes256Gcm.seal(key, nonce12, ad, [])?
+    if empty_sealed.len() != blood_crypto.AEAD_TAG_LENGTH { return 708 }
+    if blood_crypto.Aead.Aes256Gcm.open(key, nonce12, ad, empty_sealed)?.len() != 0 { return 709 }
+    if !((try blood_crypto.Aead.Aes256Gcm.open(key, nonce12, [], empty_sealed)) is .Err(.Refused)) { return 710 }
+    0
+}
+
+/// check_unavailable verifies native-only algorithms report CryptoError.Unavailable.
+priv fn check_unavailable() -> i32 needs { blood_crypto.Native } {
+    // Prepare fixture inputs for unsupported algorithm calls.
+    let seed = std.enc.hex_decode_vec("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60") catch { _ => return 800 }
+    let key = std.enc.hex_decode_vec("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f") catch { _ => return 800 }
+    let nonce12 = std.enc.hex_decode_vec("000102030405060708090a0b") catch { _ => return 800 }
+    let nonce16 = std.enc.hex_decode_vec("000000090000004a0000000031415927") catch { _ => return 800 }
+    let nonce24 = std.enc.hex_decode_vec("404142434445464748494a4b4c4d4e4f5051525354555657") catch { _ => return 800 }
+    let ad = std.bytes.of_str("associated-data")
+    let plain = std.bytes.of_str("hello")
+
+    // Verify unsupported primitives return Unavailable.
+    if !((try blood_crypto.scrypt([], [], 4, 1, 1, 32)) is .Err(.Unavailable)) { return 801 }
+    if !((try blood_crypto.ed25519_to_x25519(Vec.filled(32, 0u8))) is .Err(.Unavailable)) { return 802 }
+    if !((try blood_crypto.hchacha20(key, nonce16)) is .Err(.Unavailable)) { return 803 }
+    if !((try blood_crypto.Aead.ChaCha20Poly1305.seal(key, nonce12, ad, plain)) is .Err(.Unavailable)) { return 804 }
+    if !((try blood_crypto.Aead.XChaCha20Poly1305.seal(key, nonce24, ad, plain)) is .Err(.Unavailable)) { return 805 }
+    let block = Vec.filled(16, 0u8)
+    if !((try blood_crypto.aes256_block_encrypt(key, mut block[..])) is .Err(.Unavailable)) { return 806 }
+
+    // Verify Shamir entrypoints return Unavailable.
+    if !((try blood_crypto.scalar_random()) is .Err(.Unavailable)) { return 807 }
+    if !((try blood_crypto.scalar_check(Vec.filled(32, 0u8))) is .Err(.Unavailable)) { return 808 }
+    if !((try blood_crypto.shamir_split(Vec.filled(32, 1u8), 1, 2)) is .Err(.Unavailable)) { return 809 }
+    if !((try blood_crypto.shamir_recover(Vec.filled(32, 1u8), Vec.filled(32, 1u8))) is .Err(.Unavailable)) { return 810 }
+
+    // Verify TLS and QUIC entrypoints return Unavailable.
+    match try blood_crypto.TlsClientConfig.new([]) {
+        .Ok(cfg) => { cfg.free(); return 811 }
+        .Err(err) => if err != .Unavailable { return 811 }
+    }
+    match try blood_crypto.TlsServerConfig.new([], []) {
+        .Ok(cfg) => { cfg.free(); return 812 }
+        .Err(err) => if err != .Unavailable { return 812 }
+    }
+    if !((try blood_crypto.tls_self_signed(seed, "localhost", 7)) is .Err(.Unavailable)) { return 813 }
+    match try blood_crypto.QuicIdentity.new(seed, []) {
+        .Ok(id) => { id.free(); return 814 }
+        .Err(err) => if err != .Unavailable { return 814 }
+    }
+    0
+}
+
+/// run_all executes every WebCrypto and WASM-native check in order.
+priv fn run_all() -> i32 needs { blood_crypto.Native } fails { blood_crypto.CryptoError } {
+    // Stop immediately on the first failing suite and return its code.
+    let rc = check_backends()
+    if rc != 0 { return rc }
+    let rc2 = check_hygiene()?
+    if rc2 != 0 { return rc2 }
+    let rc3 = check_digests()?
+    if rc3 != 0 { return rc3 }
+
+    // Continue with MAC, KDF, curves, AEAD, and unavailable checks.
+    let rc4 = check_mac_and_kdf()?
+    if rc4 != 0 { return rc4 }
+    let rc5 = check_curves()?
+    if rc5 != 0 { return rc5 }
+    let rc6 = check_aead()?
+    if rc6 != 0 { return rc6 }
+    check_unavailable()
+}
+
+/// smoke_run is the WASM export invoked through WebAssembly.promising.
+@export("smoke_run")
+pub fn smoke_run() -> i32 {
+    provide { blood_crypto.Native } {
+        run_all() catch { err => err_code(err) }
+    }
+}
