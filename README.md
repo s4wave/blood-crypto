@@ -1,7 +1,7 @@
 <div align="center">
   <h1>blood-crypto</h1>
 
-  <h3>Audited cryptography FFI bindings for Blood</h3>
+  <h3>Cryptography FFI bindings for Blood</h3>
 
   <p>
     Runtime-loaded bindings to libsodium, rustls, BoringSSL, OpenSSL, and browser Web Crypto (WASM/JSPI) with automatic priority selection and zero build-time headers.
@@ -10,10 +10,10 @@
 
 --------
 
-**blood-crypto** provides audited cryptographic primitives, TLS 1.3, DTLS 1.2,
+**blood-crypto** provides cryptographic primitives, TLS 1.3, DTLS 1.2,
 and QUIC for [Blood] packages. Because Blood's native standard library
 cryptography is not yet audited, `blood-crypto` delegates every cryptographic
-operation to established C/Rust implementations loaded dynamically at run time.
+operation to established audited C/Rust implementations loaded dynamically at run time.
 
 Backends are probed once per process and dispatched per capability in strict
 priority order:
