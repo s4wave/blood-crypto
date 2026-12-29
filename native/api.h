@@ -17,7 +17,7 @@
 
 #if !defined(_WIN32) && !defined(__wasm__)
 #include <sys/time.h>
-#elif defined(_WIN32)
+#elif defined(_WIN32) || defined(__wasm__)
 struct timeval {
   long tv_sec;
   long tv_usec;

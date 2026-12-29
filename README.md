@@ -34,7 +34,11 @@ priority order:
    HMAC, HKDF, Ed25519, X25519, and AES-256-GCM) alongside in-WASM BLAKE3 1.8.9
 
 Official **BLAKE3 1.8.9** C reference sources (CC0) are vendored directly for
-BLAKE3 hashing and `blake3_derive_key`.
+BLAKE3 hashing and `blake3_derive_key`. Portable ISO C11 implementations of
+**FIPS 202 (SHA3-256, SHAKE256)**, **FIPS 203 (ML-KEM-768)**, and **FIPS 204
+(ML-DSA-65)** run identically on native targets and `wasm32-unknown-unknown`,
+and compose with the active X25519 backend to provide **X-Wing** hybrid KEM
+(`draft-connolly-cfrg-xwing-kem`).
 
 [Blood]: https://github.com/aperturerobotics/blood
 
@@ -138,7 +142,9 @@ On `wasm32-unknown-unknown`, `blood-crypto` compiles with zero POSIX or OS
 headers:
 
 - **In-WASM (zero JS calls)**: vendored BLAKE3 1.8.9 (`blake3`,
-  `blake3_derive_key`), `cleanse`, and `constant_time_eq`.
+  `blake3_derive_key`), FIPS 202 (`sha3_256`, `shake256`), FIPS 203
+  (`mlkem768_*`), FIPS 204 (`mldsa65_*`), `cleanse`, and `constant_time_eq`.
+  `xwing_*` combines in-WASM ML-KEM-768 and SHA3/SHAKE256 with WebCrypto X25519.
 - **Web Crypto API via JSPI (`wasm/webcrypto.mjs`)**: `available_backends`
   (`Backend.WebCrypto`), `random_bytes` (sync `crypto.getRandomValues`, chunked
   at 65,536 bytes), `sha256` (one-shot, streaming `Sha256`, and value-typed

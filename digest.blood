@@ -12,6 +12,9 @@ pub const SHA512_LENGTH: u64 = 64
 /// BLAKE3_LENGTH is the default byte length of a BLAKE3 digest.
 pub const BLAKE3_LENGTH: u64 = 32
 
+/// SHA3_256_LENGTH is the byte length of a SHA3-256 digest.
+pub const SHA3_256_LENGTH: u64 = 32
+
 /// DIGEST_SHA256 selects SHA-256 in Native.digest.
 priv const DIGEST_SHA256: u32 = 1
 
@@ -61,6 +64,20 @@ pub fn blake3_derive_key(context: str, material: [u8]) -> Vec<u8> needs { Native
 pub fn blake3_derive_key_len(context: str, material: [u8], length: u64) -> Vec<u8> needs { Native } fails { CryptoError } {
     let out: Vec<u8> = Vec.filled(length, 0u8)
     check(Native.blake3(std.bytes.of_str(context), material, mut out[..]))?
+    out
+}
+
+/// sha3_256 returns the 32-byte FIPS 202 SHA3-256 digest of data.
+pub fn sha3_256(data: [u8]) -> Vec<u8> needs { Native } fails { CryptoError } {
+    let out: Vec<u8> = Vec.filled(SHA3_256_LENGTH, 0u8)
+    check(Native.sha3_256(data, mut out[..]))?
+    out
+}
+
+/// shake256 returns length bytes derived from data using FIPS 202 SHAKE256.
+pub fn shake256(data: [u8], length: u64) -> Vec<u8> needs { Native } fails { CryptoError } {
+    let out: Vec<u8> = Vec.filled(length, 0u8)
+    check(Native.shake256(data, mut out[..]))?
     out
 }
 

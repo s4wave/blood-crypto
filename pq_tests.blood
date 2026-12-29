@@ -1,0 +1,169 @@
+namespace blood_crypto
+
+/// seq_bytes returns length bytes starting from start and incrementing modulo 256.
+priv fn seq_bytes(length: u64, start: u8) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(length)
+    for i in 0..length { out.push(((start.to_u64() + i) % 256).to_u8()) }
+    out
+}
+
+test "SHA3-256 and SHAKE256 FIPS 202 vectors" {
+    provide { Native } {
+        assert to_hex(sha3_256([])?) == "a7ffc6f8bf1ed76651c14756a061d662f580ff4de43b49fa82d80a4b80f8434a"
+        assert to_hex(sha3_256(std.bytes.of_str("abc"))?) == "3a985da74fe225b2045c172d6bd390bd855f086e3e9d525b46bfe24511431532"
+        assert to_hex(shake256(std.bytes.of_str("abc"), 64)?) ==
+            "483366601360a8771c6863080cc4114d8db44530f8f1e1ee4f94ea37e78b5739d5a15bef186a5386c75744c0527e1faa9f8726e462a12a4feb06bd8801e751e4"
+        assert shake256([], 0)?.len() == 0
+    }
+}
+
+test "ML-KEM-768 Go FIPS 203 interop KAT, implicit rejection, and bounds" {
+    provide { Native } {
+        let seed = seq_bytes(MLKEM768_SEED_LENGTH, 0x00u8)
+        let ek = mlkem768_public(seed)?
+        assert ek.len() == MLKEM768_PUBLIC_KEY_LENGTH
+        assert to_hex(sha256(ek)?) == "0b7934c83125c788995e2ba6bd761e33046b3e40571be53e023309a29f398cc9"
+        assert to_hex(ek[..32]) == "298aa10d423c8dda069d02bc59e6cdf03a096b8b3da4cab9b80ca4a14907672c"
+        assert to_hex(ek[1152..]) == "5e43481c3eeb397eb192505229b67a201ea893c3e2cb32da8bc342fa4dea0578"
+
+        let m = seq_bytes(MLKEM768_ENCAPSULATION_SEED_LENGTH, 0x40u8)
+        let encap = mlkem768_encapsulate_deterministic(ek, m)?
+        assert encap.ciphertext.len() == MLKEM768_CIPHERTEXT_LENGTH
+        assert encap.shared_secret.len() == MLKEM768_SHARED_SECRET_LENGTH
+        assert to_hex(sha256(encap.ciphertext)?) == "dbf4e9aa48b078ad46ec1c9c47bda8c2d2fec9d0e7a21bd48d2238a2abedb856"
+        assert to_hex(encap.shared_secret) == "9cddd089ffe70e3996e76f7c8d06746df34d07e8657bc0fcf2bb0e1c3084aea1"
+        assert mlkem768_decapsulate(seed, encap.ciphertext)? == encap.shared_secret
+
+        // Tampered ciphertext must trigger FIPS 203 implicit rejection matching Go.
+        let bad_ct = encap.ciphertext.clone()
+        bad_ct[0] = bad_ct[0] ^ 1u8
+        assert to_hex(mlkem768_decapsulate(seed, bad_ct)?) == "dcfc80c6db46ff7028e3a4398651c063ae7a42c107a6dc8cb07141861698ab92"
+
+        // Randomized encapsulate and decapsulate round-trip.
+        let rand_encap = mlkem768_encapsulate(ek)?
+        assert mlkem768_decapsulate(seed, rand_encap.ciphertext)? == rand_encap.shared_secret
+
+        // Encapsulation key with unreduced 12-bit coefficient 3329 (0x0d01) must be rejected.
+        let bad_ek = ek.clone()
+        bad_ek[0] = 0x01u8
+        bad_ek[1] = 0x0du8
+        bad_ek[2] = 0x00u8
+        assert (try mlkem768_encapsulate_deterministic(bad_ek, m)) is .Err(.InvalidInput)
+        assert (try mlkem768_public(Vec.filled(32, 0u8))) is .Err(.InvalidInput)
+        assert (try mlkem768_decapsulate(seed, Vec.filled(16, 0u8))) is .Err(.InvalidInput)
+    }
+}
+
+test "ML-DSA-65 Go FIPS 204 interop KAT, hedged signing, contexts, and rejections" {
+    provide { Native } {
+        let seed = seq_bytes(MLDSA65_SEED_LENGTH, 0x10u8)
+        let pk = mldsa65_public(seed)?
+        assert pk.len() == MLDSA65_PUBLIC_KEY_LENGTH
+        assert to_hex(sha256(pk)?) == "06db29355658b39ad798483378ec0d1b787c5b5b2192c7c8c07a55e77775dee7"
+        assert to_hex(pk[..32]) == "aa54d506b987f3ee4b194dcef6268a07af22640d4ebd81b2b689de58241f65d3"
+        assert to_hex(pk[1920..]) == "6741f3209f3c5a85828a282bada3525a33c08d630c13546f2ab11f0f6efbfdad"
+
+        // Deterministic signature must match Go stdlib crypto/mldsa bit for bit.
+        let msg = std.bytes.of_str("spacewave post-quantum mldsa65 interop vector")
+        let det_sig = mldsa65_sign_deterministic(seed, msg)?
+        assert det_sig.len() == MLDSA65_SIGNATURE_LENGTH
+        assert to_hex(sha256(det_sig)?) == "85b440ef4945cf7fda9518a1b1adf8629ee0b404f9f134f4a1e47ba22031cc2a"
+        assert to_hex(det_sig[..48]) ==
+            "315c399515bd4ada97c0a0d715ed246250baf35e64cd886ad119d696c806513baae7f7eb09dcb57051c4466bfdb7e12a"
+        assert to_hex(det_sig[3245..]) ==
+            "5552345c98b4cae408094148548695f6152693a0f80225656c8f900508a7fcff61e9000000000000000000000000000000000000000000000000050d12181d1f"
+        mldsa65_verify(pk, msg, det_sig)?
+
+        // Deterministic signing with FIPS 204 context and empty message must also match Go.
+        let ctx = std.bytes.of_str("spacewave-ctx-v1")
+        let ctx_sig = mldsa65_sign_deterministic_with_context(seed, msg, ctx)?
+        assert to_hex(sha256(ctx_sig)?) == "04a85b6904119821a2bd5954882a5e95fd86b24f02ed0fda738be89d60066bbf"
+        mldsa65_verify_with_context(pk, msg, ctx, ctx_sig)?
+        assert (try mldsa65_verify(pk, msg, ctx_sig)) is .Err(.Refused)
+        assert (try mldsa65_verify_with_context(pk, msg, std.bytes.of_str("wrong-ctx"), ctx_sig)) is .Err(.Refused)
+
+        let empty_sig = mldsa65_sign_deterministic(seed, [])?
+        assert to_hex(sha256(empty_sig)?) == "a75140a1719df1a557403b0c52e52ea5982976ac47d4d48a837f8d00bfa0bbd0"
+        mldsa65_verify(pk, [], empty_sig)?
+
+        // Random keygen and hedged signing produce distinct valid signatures.
+        let kp = mldsa65_generate()?
+        assert kp.seed.len() == MLDSA65_SEED_LENGTH
+        assert kp.public_key == mldsa65_public(kp.seed)?
+        let sig1 = mldsa65_sign(kp.seed, msg)?
+        let sig2 = mldsa65_sign(kp.seed, msg)?
+        assert sig1 != sig2
+        mldsa65_verify(kp.public_key, msg, sig1)?
+        mldsa65_verify(kp.public_key, msg, sig2)?
+
+        // Tampered message, tampered signature, and malformed hint encoding must be refused.
+        assert (try mldsa65_verify(pk, std.bytes.of_str("tampered"), det_sig)) is .Err(.Refused)
+        let bad_sig = det_sig.clone()
+        bad_sig[0] = bad_sig[0] ^ 1u8
+        assert (try mldsa65_verify(pk, msg, bad_sig)) is .Err(.Refused)
+        let bad_hint_limit = det_sig.clone()
+        bad_hint_limit[MLDSA65_SIGNATURE_LENGTH - 1] = 56u8
+        assert (try mldsa65_verify(pk, msg, bad_hint_limit)) is .Err(.Refused)
+        let bad_hint_pad = det_sig.clone()
+        bad_hint_pad[MLDSA65_SIGNATURE_LENGTH - 7] = 1u8
+        assert (try mldsa65_verify(pk, msg, bad_hint_pad)) is .Err(.Refused)
+
+        // Invalid key, signature, and context lengths must fail with InvalidInput.
+        assert (try mldsa65_public(Vec.filled(16, 0u8))) is .Err(.InvalidInput)
+        assert (try mldsa65_sign_with_context(seed, msg, Vec.filled(256, 0u8))) is .Err(.InvalidInput)
+        assert (try mldsa65_verify(Vec.filled(32, 0u8), msg, det_sig)) is .Err(.InvalidInput)
+        assert (try mldsa65_verify(pk, msg, Vec.filled(64, 0u8))) is .Err(.InvalidInput)
+    }
+}
+
+test "X-Wing Go interop KAT, random round-trip, and low-order rejections" {
+    provide { Native } {
+        let seed = seq_bytes(XWING_SEED_LENGTH, 0x20u8)
+        let pk = xwing_public(seed)?
+        assert pk.len() == XWING_PUBLIC_KEY_LENGTH
+        assert to_hex(sha256(pk)?) == "a1f324bc0701f1234fbba7b11901023b3644f3bb8c6eb4ee4368d7e859eb6228"
+        assert to_hex(pk[1184..]) == "0b3cca851e1ebfe05c47efe16a2ff8a7e9d1cc05245d13c1391377dcf9938a59"
+
+        let eseed = seq_bytes(XWING_ENCAPSULATION_SEED_LENGTH, 0x80u8)
+        let encap = xwing_encapsulate_deterministic(pk, eseed)?
+        assert encap.ciphertext.len() == XWING_CIPHERTEXT_LENGTH
+        assert encap.shared_secret.len() == XWING_SHARED_SECRET_LENGTH
+        assert to_hex(sha256(encap.ciphertext)?) == "a064b74d96ca55976c210fcc33a6ae0bda93878baba064241800dc3a7cb15b50"
+        assert to_hex(encap.ciphertext[1088..]) == "605a725d2a4adfeeb1a29e17edd621c1b7593ee8cdbc44ac6c4ab6e2f805d23c"
+        assert to_hex(encap.shared_secret) == "0e20e697554229abbc98134c110c59120971a5973a9929c65cb932283762efde"
+        assert xwing_decapsulate(seed, encap.ciphertext)? == encap.shared_secret
+
+        // Randomized keygen, encapsulation, and decapsulation round-trip.
+        let kp = xwing_generate()?
+        assert kp.seed.len() == XWING_SEED_LENGTH
+        assert kp.public_key == xwing_public(kp.seed)?
+        let rand_encap = xwing_encapsulate(kp.public_key)?
+        assert xwing_decapsulate(kp.seed, rand_encap.ciphertext)? == rand_encap.shared_secret
+
+        // Tampering either the ML-KEM-768 or X25519 ciphertext changes the combined secret.
+        let bad_mlkem_ct = encap.ciphertext.clone()
+        bad_mlkem_ct[0] = bad_mlkem_ct[0] ^ 1u8
+        assert xwing_decapsulate(seed, bad_mlkem_ct)? != encap.shared_secret
+        let bad_x25519_ct = encap.ciphertext.clone()
+        bad_x25519_ct[1088] = bad_x25519_ct[1088] ^ 1u8
+        assert xwing_decapsulate(seed, bad_x25519_ct)? != encap.shared_secret
+
+        // Low-order all-zero X25519 peer keys must be refused in both directions.
+        let zero_xpk = pk.clone()
+        for i in 1184..1216 { zero_xpk[i] = 0u8 }
+        assert (try xwing_encapsulate_deterministic(zero_xpk, eseed)) is .Err(.Refused)
+        let zero_xct = encap.ciphertext.clone()
+        for i in 1088..1120 { zero_xct[i] = 0u8 }
+        assert (try xwing_decapsulate(seed, zero_xct)) is .Err(.Refused)
+
+        // Malformed ML-KEM-768 modulus and invalid input lengths must fail with InvalidInput.
+        let bad_pk = pk.clone()
+        bad_pk[0] = 0x01u8
+        bad_pk[1] = 0x0du8
+        bad_pk[2] = 0x00u8
+        assert (try xwing_encapsulate_deterministic(bad_pk, eseed)) is .Err(.InvalidInput)
+        assert (try xwing_public(Vec.filled(16, 0u8))) is .Err(.InvalidInput)
+        assert (try xwing_encapsulate_deterministic(pk, Vec.filled(32, 0u8))) is .Err(.InvalidInput)
+        assert (try xwing_decapsulate(seed, Vec.filled(10, 0u8))) is .Err(.InvalidInput)
+    }
+}

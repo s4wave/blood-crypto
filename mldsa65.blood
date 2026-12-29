@@ -1,0 +1,80 @@
+namespace blood_crypto
+
+/// MLDSA65_SEED_LENGTH is the byte length of an ML-DSA-65 private key seed.
+pub const MLDSA65_SEED_LENGTH: u64 = 32
+
+/// MLDSA65_PUBLIC_KEY_LENGTH is the byte length of an ML-DSA-65 public key.
+pub const MLDSA65_PUBLIC_KEY_LENGTH: u64 = 1952
+
+/// MLDSA65_SIGNATURE_LENGTH is the byte length of an ML-DSA-65 signature.
+pub const MLDSA65_SIGNATURE_LENGTH: u64 = 3309
+
+/// MLDSA65_MAX_CONTEXT_LENGTH is the maximum FIPS 204 ML-DSA context byte length.
+pub const MLDSA65_MAX_CONTEXT_LENGTH: u64 = 255
+
+/// MlDsa65KeyPair holds a generated 32-byte ML-DSA-65 seed and its 1952-byte public key.
+pub struct MlDsa65KeyPair {
+    /// seed is the 32-byte secret key seed.
+    pub seed: Vec<u8>
+    /// public_key is the 1952-byte public verification key.
+    pub public_key: Vec<u8>
+}
+
+/// mldsa65_generate creates a fresh random ML-DSA-65 seed and derives its public key.
+pub fn mldsa65_generate() -> MlDsa65KeyPair needs { Native } fails { CryptoError } {
+    let seed = random_bytes(MLDSA65_SEED_LENGTH)?
+    let public_key = match try mldsa65_public(seed) {
+        .Ok(pk) => pk
+        .Err(err) => {
+            cleanse(mut seed[..])
+            fail err
+        }
+    }
+    MlDsa65KeyPair { seed, public_key }
+}
+
+/// mldsa65_public derives the 1952-byte FIPS 204 ML-DSA-65 public key from a 32-byte seed.
+pub fn mldsa65_public(seed: [u8]) -> Vec<u8> needs { Native } fails { CryptoError } {
+    let out: Vec<u8> = Vec.filled(MLDSA65_PUBLIC_KEY_LENGTH, 0u8)
+    check(Native.mldsa65_public(seed, mut out[..]))?
+    out
+}
+
+/// mldsa65_sign produces a hedged 3309-byte FIPS 204 ML-DSA-65 signature with an empty context.
+pub fn mldsa65_sign(seed: [u8], message: [u8]) -> Vec<u8> needs { Native } fails { CryptoError } {
+    mldsa65_sign_with_context(seed, message, [])?
+}
+
+/// mldsa65_sign_with_context produces a hedged 3309-byte FIPS 204 ML-DSA-65 signature with context.
+pub fn mldsa65_sign_with_context(seed: [u8], message: [u8], context: [u8]) -> Vec<u8> needs { Native } fails { CryptoError } {
+    // Draw 32 bytes of hedging randomness, sign, and cleanse the temporary randomness before returning.
+    let rnd = random_bytes(MLDSA65_SEED_LENGTH)?
+    let out: Vec<u8> = Vec.filled(MLDSA65_SIGNATURE_LENGTH, 0u8)
+    let status = Native.mldsa65_sign(seed, message, context, rnd, mut out[..])
+    cleanse(mut rnd[..])
+    check(status)?
+    out
+}
+
+/// mldsa65_sign_deterministic produces a deterministic 3309-byte FIPS 204 ML-DSA-65 signature with an empty context.
+pub fn mldsa65_sign_deterministic(seed: [u8], message: [u8]) -> Vec<u8> needs { Native } fails { CryptoError } {
+    mldsa65_sign_deterministic_with_context(seed, message, [])?
+}
+
+/// mldsa65_sign_deterministic_with_context produces a deterministic 3309-byte FIPS 204 ML-DSA-65 signature with context.
+pub fn mldsa65_sign_deterministic_with_context(seed: [u8], message: [u8], context: [u8]) -> Vec<u8> needs { Native } fails { CryptoError } {
+    let rnd: Vec<u8> = Vec.filled(MLDSA65_SEED_LENGTH, 0u8)
+    let out: Vec<u8> = Vec.filled(MLDSA65_SIGNATURE_LENGTH, 0u8)
+    check(Native.mldsa65_sign(seed, message, context, rnd, mut out[..]))?
+    out
+}
+
+/// mldsa65_verify checks signature against public_key and message with an empty context, failing with Refused on mismatch.
+pub fn mldsa65_verify(public_key: [u8], message: [u8], signature: [u8]) needs { Native } fails { CryptoError } {
+    check(Native.mldsa65_verify(public_key, message, [], signature))?
+}
+
+/// mldsa65_verify_with_context checks signature against public_key, message, and context, failing with Refused on mismatch.
+pub fn mldsa65_verify_with_context(public_key: [u8], message: [u8], context: [u8], signature: [u8]) needs { Native } fails { CryptoError } {
+    check(Native.mldsa65_verify(public_key, message, context, signature))?
+}

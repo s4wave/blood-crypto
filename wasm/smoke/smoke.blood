@@ -229,6 +229,53 @@ priv fn check_unavailable() -> i32 needs { blood_crypto.Native } {
     0
 }
 
+/// seq_bytes returns length bytes starting from start and incrementing modulo 256.
+priv fn seq_bytes(length: u64, start: u8) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(length)
+    for i in 0..length { out.push(((start.to_u64() + i) % 256).to_u8()) }
+    out
+}
+
+/// check_pq verifies SHA3-256, SHAKE256, ML-DSA-65, and X-Wing in WASM.
+priv fn check_pq() -> i32 needs { blood_crypto.Native } fails { blood_crypto.CryptoError } {
+    // Verify FIPS 202 SHA3-256 and SHAKE256 vectors.
+    if to_hex(blood_crypto.sha3_256(std.bytes.of_str("abc"))?) !=
+        "3a985da74fe225b2045c172d6bd390bd855f086e3e9d525b46bfe24511431532" { return 901 }
+    if to_hex(blood_crypto.shake256(std.bytes.of_str("abc"), 64)?) !=
+        "483366601360a8771c6863080cc4114d8db44530f8f1e1ee4f94ea37e78b5739d5a15bef186a5386c75744c0527e1faa9f8726e462a12a4feb06bd8801e751e4" { return 902 }
+
+    // Verify ML-DSA-65 deterministic Go KAT, hedged signing, and tampered refusal.
+    let dsa_seed = seq_bytes(blood_crypto.MLDSA65_SEED_LENGTH, 0x10u8)
+    let dsa_pk = blood_crypto.mldsa65_public(dsa_seed)?
+    if to_hex(blood_crypto.sha256(dsa_pk)?) != "06db29355658b39ad798483378ec0d1b787c5b5b2192c7c8c07a55e77775dee7" { return 903 }
+    let msg = std.bytes.of_str("spacewave post-quantum mldsa65 interop vector")
+    let det_sig = blood_crypto.mldsa65_sign_deterministic(dsa_seed, msg)?
+    if to_hex(blood_crypto.sha256(det_sig)?) != "85b440ef4945cf7fda9518a1b1adf8629ee0b404f9f134f4a1e47ba22031cc2a" { return 904 }
+    blood_crypto.mldsa65_verify(dsa_pk, msg, det_sig)?
+
+    // Confirm hedged signing verifies and tampered signatures are refused.
+    let hedged_sig = blood_crypto.mldsa65_sign(dsa_seed, msg)?
+    blood_crypto.mldsa65_verify(dsa_pk, msg, hedged_sig)?
+    let bad_sig = det_sig.clone()
+    bad_sig[0] = bad_sig[0] ^ 1u8
+    if !((try blood_crypto.mldsa65_verify(dsa_pk, msg, bad_sig)) is .Err(.Refused)) { return 905 }
+
+    // Verify X-Wing Go KAT keygen, deterministic encapsulation, decapsulation, and random round-trip.
+    let xw_seed = seq_bytes(blood_crypto.XWING_SEED_LENGTH, 0x20u8)
+    let xw_pk = blood_crypto.xwing_public(xw_seed)?
+    if to_hex(blood_crypto.sha256(xw_pk)?) != "a1f324bc0701f1234fbba7b11901023b3644f3bb8c6eb4ee4368d7e859eb6228" { return 910 }
+    let xw_eseed = seq_bytes(blood_crypto.XWING_ENCAPSULATION_SEED_LENGTH, 0x80u8)
+    let xw_encap = blood_crypto.xwing_encapsulate_deterministic(xw_pk, xw_eseed)?
+    if to_hex(blood_crypto.sha256(xw_encap.ciphertext)?) != "a064b74d96ca55976c210fcc33a6ae0bda93878baba064241800dc3a7cb15b50" { return 911 }
+    if to_hex(xw_encap.shared_secret) != "0e20e697554229abbc98134c110c59120971a5973a9929c65cb932283762efde" { return 912 }
+    if blood_crypto.xwing_decapsulate(xw_seed, xw_encap.ciphertext)? != xw_encap.shared_secret { return 913 }
+
+    // Confirm random X-Wing round-trip works over WebCrypto X25519 + in-WASM ML-KEM-768.
+    let xw_rand = blood_crypto.xwing_encapsulate(xw_pk)?
+    if blood_crypto.xwing_decapsulate(xw_seed, xw_rand.ciphertext)? != xw_rand.shared_secret { return 914 }
+    0
+}
+
 /// run_all executes every WebCrypto and WASM-native check in order.
 priv fn run_all() -> i32 needs { blood_crypto.Native } fails { blood_crypto.CryptoError } {
     // Stop immediately on the first failing suite and return its code.
@@ -239,13 +286,17 @@ priv fn run_all() -> i32 needs { blood_crypto.Native } fails { blood_crypto.Cryp
     let rc3 = check_digests()?
     if rc3 != 0 { return rc3 }
 
-    // Continue with MAC, KDF, curves, AEAD, and unavailable checks.
+    // Continue with MAC, KDF, curves, and AEAD checks.
     let rc4 = check_mac_and_kdf()?
     if rc4 != 0 { return rc4 }
     let rc5 = check_curves()?
     if rc5 != 0 { return rc5 }
     let rc6 = check_aead()?
     if rc6 != 0 { return rc6 }
+
+    // Run post-quantum checks and verify unavailable native-only entrypoints.
+    let rc7 = check_pq()?
+    if rc7 != 0 { return rc7 }
     check_unavailable()
 }
 

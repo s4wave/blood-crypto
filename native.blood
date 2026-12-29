@@ -129,6 +129,12 @@ pub shareable extern service Native {
     /// blake3 hashes data, or derives key material when context is non-empty.
     priv fn blake3(context: [u8], data: [u8], mut out: [u8]) -> i32 = "bc_blake3"
 
+    /// sha3_256 computes the 32-byte FIPS 202 SHA3-256 digest of data.
+    priv fn sha3_256(data: [u8], mut out: [u8]) -> i32 = "bc_sha3_256"
+
+    /// shake256 expands data into out using FIPS 202 SHAKE256.
+    priv fn shake256(data: [u8], mut out: [u8]) -> i32 = "bc_shake256"
+
     /// hmac_sha256 computes a 32-byte HMAC-SHA256 authentication tag.
     priv fn hmac_sha256(key: [u8], data: [u8], mut out: [u8]) -> i32 = "bc_hmac_sha256"
 
@@ -158,6 +164,24 @@ pub shareable extern service Native {
 
     /// x25519_shared computes a 32-byte shared secret and rejects all-zero outputs.
     priv fn x25519_shared(key: [u8], peer: [u8], mut out: [u8]) -> i32 = "bc_x25519_shared"
+
+    /// mlkem768_public derives the 1184-byte ML-KEM-768 encapsulation key from a 64-byte seed.
+    priv fn mlkem768_public(seed: [u8], mut out: [u8]) -> i32 = "bc_mlkem768_public"
+
+    /// mlkem768_encapsulate deterministically encapsulates a 32-byte secret and 1088-byte ciphertext.
+    priv fn mlkem768_encapsulate(ek: [u8], m: [u8], mut ss: [u8], mut ct: [u8]) -> i32 = "bc_mlkem768_encapsulate"
+
+    /// mlkem768_decapsulate recovers the 32-byte shared secret from a 1088-byte ciphertext.
+    priv fn mlkem768_decapsulate(seed: [u8], ct: [u8], mut ss: [u8]) -> i32 = "bc_mlkem768_decapsulate"
+
+    /// mldsa65_public derives the 1952-byte ML-DSA-65 public key from a 32-byte seed.
+    priv fn mldsa65_public(seed: [u8], mut out: [u8]) -> i32 = "bc_mldsa65_public"
+
+    /// mldsa65_sign produces a 3309-byte FIPS 204 ML-DSA-65 signature using seed, context, and 32-byte rnd.
+    priv fn mldsa65_sign(seed: [u8], message: [u8], context: [u8], rnd: [u8], mut out: [u8]) -> i32 = "bc_mldsa65_sign"
+
+    /// mldsa65_verify checks a 3309-byte FIPS 204 ML-DSA-65 signature against public_key, message, and context.
+    priv fn mldsa65_verify(public_key: [u8], message: [u8], context: [u8], signature: [u8]) -> i32 = "bc_mldsa65_verify"
 
     /// hchacha20 derives a 32-byte subkey from a 32-byte key and 16-byte nonce.
     priv fn hchacha20(key: [u8], nonce: [u8], mut out: [u8]) -> i32 = "bc_hchacha20"
