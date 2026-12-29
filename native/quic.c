@@ -55,9 +55,14 @@ enum {
 static const unsigned char ALPN[] = {7, 'b', 'i', 'f', 'r', 'o', 's', 't'};
 
 struct bc_quic {
+  const struct bc_evp_api *o;
   SSL *listener;
   BIO *wire;
-  BIO_ADDR *peer;
+  BIO_ADDR *rx_peer;
+  BIO_ADDR *tx_peer;
+  uint8_t rx_addr[16];
+  size_t rx_addr_len;
+  uint32_t rx_port;
 };
 
 static int accept_certificate(void *store, void *data) {
@@ -145,12 +150,13 @@ void bc_quic_identity_free(SSL_CTX *identity) {
 }
 
 void bc_quic_free(struct bc_quic *endpoint) {
-  const struct bc_evp_api *o = bc_openssl_quic();
   if (endpoint == NULL) return;
+  const struct bc_evp_api *o = endpoint->o != NULL ? endpoint->o : bc_openssl_quic();
   if (o != NULL) {
     o->SSL_free(endpoint->listener);
     o->BIO_free(endpoint->wire);
-    o->BIO_ADDR_free(endpoint->peer);
+    o->BIO_ADDR_free(endpoint->rx_peer);
+    o->BIO_ADDR_free(endpoint->tx_peer);
   }
   free(endpoint);
 }
@@ -160,11 +166,14 @@ struct bc_quic *bc_quic_new(SSL_CTX *identity, uint32_t mtu, uint32_t validate) 
   if (o == NULL || identity == NULL || mtu < 1200 || mtu > 65527) return NULL;
   struct bc_quic *endpoint = calloc(1, sizeof *endpoint);
   if (endpoint == NULL) return NULL;
+  endpoint->o = o;
 
   o->ERR_clear_error();
   BIO *inner = NULL;
-  endpoint->peer = o->BIO_ADDR_new();
-  int ok = endpoint->peer != NULL && o->BIO_new_bio_dgram_pair(&inner, WIRE_BUFFER, &endpoint->wire, WIRE_BUFFER) == 1;
+  endpoint->rx_peer = o->BIO_ADDR_new();
+  endpoint->tx_peer = o->BIO_ADDR_new();
+  int ok = endpoint->rx_peer != NULL && endpoint->tx_peer != NULL &&
+           o->BIO_new_bio_dgram_pair(&inner, WIRE_BUFFER, &endpoint->wire, WIRE_BUFFER) == 1;
   if (ok) endpoint->listener = o->SSL_new_listener(identity, validate ? 0 : LISTENER_NO_VALIDATE);
   if (endpoint->listener == NULL) {
     o->BIO_free(inner);
@@ -184,18 +193,30 @@ struct bc_quic *bc_quic_new(SSL_CTX *identity, uint32_t mtu, uint32_t validate) 
   return NULL;
 }
 
-static int set_peer(const struct bc_evp_api *o, struct bc_quic *endpoint, const uint8_t *address, size_t len, uint32_t port) {
+/* set_rx_peer updates endpoint->rx_peer only when address or port changes to skip repeated BIO_ADDR_clear calls. */
+static int set_rx_peer(struct bc_quic *endpoint, const uint8_t *address, size_t len, uint32_t port) {
   if (endpoint == NULL || address == NULL || (len != 4 && len != 16) || port > 65535) return 0;
-  return o->BIO_ADDR_rawmake(endpoint->peer, len == 4 ? AF_INET : AF_INET6, address, len, htons((uint16_t)port)) == 1;
+  if (endpoint->rx_addr_len == len && endpoint->rx_port == port && memcmp(endpoint->rx_addr, address, len) == 0) {
+    return 1;
+  }
+  if (endpoint->o->BIO_ADDR_rawmake(endpoint->rx_peer, len == 4 ? AF_INET : AF_INET6, address, len,
+                                    htons((uint16_t)port)) != 1) {
+    endpoint->rx_addr_len = 0;
+    return 0;
+  }
+  memcpy(endpoint->rx_addr, address, len);
+  endpoint->rx_addr_len = len;
+  endpoint->rx_port = port;
+  return 1;
 }
 
 int bc_quic_feed(struct bc_quic *endpoint, const uint8_t *address, size_t address_len, uint32_t port, const uint8_t *data,
                  size_t len) {
-  const struct bc_evp_api *o = bc_openssl_quic();
-  if (o == NULL) return BC_ERR_UNAVAILABLE;
+  if (endpoint == NULL) return bc_openssl_quic() == NULL ? BC_ERR_UNAVAILABLE : BC_ERR_INVALID;
+  const struct bc_evp_api *o = endpoint->o;
   size_t done = 0;
-  if ((data == NULL && len > 0) || !set_peer(o, endpoint, address, address_len, port)) return BC_ERR_INVALID;
-  BIO_MSG message = {.data = (void *)(uintptr_t)data, .data_len = len, .local = endpoint->peer};
+  if ((data == NULL && len > 0) || !set_rx_peer(endpoint, address, address_len, port)) return BC_ERR_INVALID;
+  BIO_MSG message = {.data = (void *)(uintptr_t)data, .data_len = len, .local = endpoint->rx_peer};
   if (o->BIO_sendmmsg(endpoint->wire, &message, sizeof message, 1, 0, &done) != 1) o->ERR_clear_error();
   return BC_OK;
 }
@@ -205,39 +226,42 @@ int bc_quic_drain(struct bc_quic *endpoint, uint8_t *address, size_t address_cap
   if (address_len != NULL) *address_len = 0;
   if (port != NULL) *port = 0;
   if (out_len != NULL) *out_len = 0;
-  const struct bc_evp_api *o = bc_openssl_quic();
-  if (o == NULL) return BC_ERR_UNAVAILABLE;
-  if (endpoint == NULL || address == NULL || address_len == NULL || port == NULL || out == NULL || out_len == NULL ||
-      address_cap < 16) {
+  if (endpoint == NULL) return bc_openssl_quic() == NULL ? BC_ERR_UNAVAILABLE : BC_ERR_INVALID;
+  if (address == NULL || address_len == NULL || port == NULL || out == NULL || out_len == NULL || address_cap < 16) {
     return BC_ERR_INVALID;
   }
+  const struct bc_evp_api *o = endpoint->o;
   size_t done = 0;
-  BIO_MSG message = {.data = out, .data_len = out_cap, .local = endpoint->peer};
+  BIO_MSG message = {.data = out, .data_len = out_cap, .local = endpoint->tx_peer};
   if (o->BIO_recvmmsg(endpoint->wire, &message, sizeof message, 1, 0, &done) != 1 || done != 1) {
     o->ERR_clear_error();
     return BC_WANT_INPUT;
   }
-  if (o->BIO_ADDR_rawaddress(endpoint->peer, address, address_len) != 1 || *address_len > address_cap) return BC_ERR_FAILED;
-  *port = ntohs(o->BIO_ADDR_rawport(endpoint->peer));
+  /* Query the required address length before writing so an unexpected family can never overrun address_cap. */
+  size_t need = 0;
+  if (o->BIO_ADDR_rawaddress(endpoint->tx_peer, NULL, &need) != 1 || (need != 4 && need != 16) || need > address_cap ||
+      o->BIO_ADDR_rawaddress(endpoint->tx_peer, address, address_len) != 1 || *address_len != need) {
+    *address_len = 0;
+    return BC_ERR_FAILED;
+  }
+  *port = ntohs(o->BIO_ADDR_rawport(endpoint->tx_peer));
   *out_len = message.data_len;
   return BC_OK;
 }
 
 int bc_quic_tick(struct bc_quic *endpoint) {
-  const struct bc_evp_api *o = bc_openssl_quic();
-  if (o == NULL) return BC_ERR_UNAVAILABLE;
-  if (endpoint == NULL) return BC_ERR_INVALID;
+  if (endpoint == NULL) return bc_openssl_quic() == NULL ? BC_ERR_UNAVAILABLE : BC_ERR_INVALID;
+  const struct bc_evp_api *o = endpoint->o;
   int ok = o->SSL_handle_events(endpoint->listener) == 1;
   if (!ok) o->ERR_clear_error();
   return ok ? BC_OK : BC_ERR_FAILED;
 }
 
 uint64_t bc_quic_timeout(struct bc_quic *endpoint) {
-  const struct bc_evp_api *o = bc_openssl_quic();
-  if (o == NULL || endpoint == NULL) return UINT64_MAX;
+  if (endpoint == NULL) return UINT64_MAX;
   struct timeval wait = {0, 0};
   int infinite = 0;
-  if (o->SSL_get_event_timeout(endpoint->listener, &wait, &infinite) != 1 || infinite) return UINT64_MAX;
+  if (endpoint->o->SSL_get_event_timeout(endpoint->listener, &wait, &infinite) != 1 || infinite) return UINT64_MAX;
   return (uint64_t)wait.tv_sec * 1000000 + (uint64_t)wait.tv_usec;
 }
 
@@ -249,13 +273,13 @@ static int prepare(const struct bc_evp_api *o, SSL *connection) {
 }
 
 SSL *bc_quic_dial(struct bc_quic *endpoint, const uint8_t *address, size_t address_len, uint32_t port, uint64_t idle_ms) {
-  const struct bc_evp_api *o = bc_openssl_quic();
-  if (o == NULL || !set_peer(o, endpoint, address, address_len, port)) return NULL;
+  if (!set_rx_peer(endpoint, address, address_len, port)) return NULL;
+  const struct bc_evp_api *o = endpoint->o;
   o->ERR_clear_error();
   SSL *connection = o->SSL_new_from_listener(endpoint->listener, 0);
   if (connection == NULL) return NULL;
   if (prepare(o, connection) && o->SSL_set_value_uint(connection, VALUE_CLASS_REQUEST, VALUE_IDLE_TIMEOUT, idle_ms) == 1 &&
-      o->SSL_set1_initial_peer_addr(connection, endpoint->peer) == 1 &&
+      o->SSL_set1_initial_peer_addr(connection, endpoint->rx_peer) == 1 &&
       o->SSL_set_alpn_protos(connection, ALPN, sizeof ALPN) == 0) {
     o->SSL_set_connect_state(connection);
     return connection;
@@ -266,8 +290,8 @@ SSL *bc_quic_dial(struct bc_quic *endpoint, const uint8_t *address, size_t addre
 }
 
 SSL *bc_quic_accept(struct bc_quic *endpoint) {
-  const struct bc_evp_api *o = bc_openssl_quic();
-  if (o == NULL || endpoint == NULL) return NULL;
+  if (endpoint == NULL) return NULL;
+  const struct bc_evp_api *o = endpoint->o;
   o->ERR_clear_error();
   SSL *connection = o->SSL_accept_connection(endpoint->listener, FLAG_NO_BLOCK);
   if (connection != NULL && !prepare(o, connection)) {

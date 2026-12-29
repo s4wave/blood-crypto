@@ -383,6 +383,17 @@ test "BLAKE3 output lengths and derived key lengths" {
         for out_len in [1u64, 31u64, 32u64, 33u64, 63u64, 64u64, 65u64] {
             assert blake3_len(pattern(8193), out_len)? == xof_8193[..out_len].to_vec()
         }
+
+        // Single-block short fast path (<= 64 B input) must agree with XOF across 0, 1, 32, 64, and 65 B outputs.
+        let xof_64 = blake3_len(pattern(64), 65)?
+        assert to_hex(xof_64[..32]) == "4eed7141ea4a5cd4b788606bd23f46e212af9cacebacdc7d1f4c6dc7f2511b98"
+        for out_len in [0u64, 1u64, 31u64, 32u64, 33u64, 63u64, 64u64] {
+            assert blake3_len(pattern(64), out_len)? == xof_64[..out_len].to_vec()
+        }
+        let xof_17 = blake3_len(pattern(17), 65)?
+        for out_len in [0u64, 1u64, 32u64, 64u64] {
+            assert blake3_len(pattern(17), out_len)? == xof_17[..out_len].to_vec()
+        }
     }
 }
 
@@ -400,10 +411,20 @@ test "HMAC key and message boundaries, HKDF limits, scrypt limits" {
         assert to_hex(hmac_sha256(std.bytes.of_str("key"), std.bytes.of_str("abc"))?) ==
             "9c196e32dc0175f86f4b1cb89289d6619de6bee699e4c378e68309ed97a1a6ab"
 
-        // RFC 2202 case 4, an empty message, and an empty key refusal.
+        // RFC 2202 cases 1, 2, 4, 6, and 7 (including > 64 B key hashing), empty message, and empty key refusal.
+        assert to_hex(hmac_sha1(Vec.filled(20, 0x0bu8), std.bytes.of_str("Hi There"))?) ==
+            "b617318655057264e28bc0b6fb378c8ef146be00"
+        assert to_hex(hmac_sha1(std.bytes.of_str("Jefe"), std.bytes.of_str("what do ya want for nothing?"))?) ==
+            "effcdf6ae5eb2fa2d27416d5f184df9c259a7c79"
         assert to_hex(hmac_sha1(counter_bytes(25), Vec.filled(50, 0xcdu8))?) ==
             "4c9007f4026250c6bc8414f9bf50c86c2d7235da"
+        assert to_hex(hmac_sha1(Vec.filled(80, 0xaau8), std.bytes.of_str("Test Using Larger Than Block-Size Key - Hash Key First"))?) ==
+            "aa4ae5e15272d00e95705637ce8a3b55ed402112"
+        assert to_hex(hmac_sha1(Vec.filled(80, 0xaau8), std.bytes.of_str("Test Using Larger Than Block-Size Key and Larger Than One Block-Size Data"))?) ==
+            "e8e99d0f45237d786d6bbaa7965c7808bbff1a91"
         assert to_hex(hmac_sha1(std.bytes.of_str("key"), [])?) == "f42bb0eeb018ebbd4597ae7213711ec60760843f"
+        assert hmac_sha1(Vec.filled(64, 0x55u8), std.bytes.of_str("block-edge"))?.len() == SHA1_LENGTH
+        assert (try hmac_sha1([], [1u8])) is .Err(.InvalidInput)
         assert (try hmac_sha256([], [1u8])) is .Err(.InvalidInput)
         assert hmac_sha256(Vec.filled(100, 0x11u8), [1u8])?.len() == SHA256_LENGTH
 

@@ -101,7 +101,14 @@ int bc_digest(uint32_t kind, const uint8_t *data, size_t len, uint8_t *out, size
 
   const struct bc_evp_api *e = bc_evp_any();
   if (e == NULL) return BC_ERR_UNAVAILABLE;
-  const EVP_MD *md = kind == BC_DIGEST_SHA256 ? e->EVP_sha256() : kind == BC_DIGEST_SHA1 ? e->EVP_sha1() : e->EVP_sha512();
+  if (kind == BC_DIGEST_SHA1 && e->SHA1_Init != NULL) {
+    uint64_t ctx[16];
+    int ok = e->SHA1_Init(ctx) == 1 && (len == 0 || e->SHA1_Update(ctx, src, len) == 1) && e->SHA1_Final(out, ctx) == 1;
+    bc_volatile_zero((uint8_t *)ctx, sizeof ctx);
+    if (!ok) bc_volatile_zero(out, out_len);
+    return ok ? BC_OK : BC_ERR_FAILED;
+  }
+  const EVP_MD *md = kind == BC_DIGEST_SHA256 ? e->md_sha256 : kind == BC_DIGEST_SHA1 ? e->md_sha1 : e->md_sha512;
   unsigned int written = 0;
   int ok = e->EVP_Digest(src, len, out, &written, md, NULL);
   return ok == 1 && written == out_len ? BC_OK : BC_ERR_FAILED;
@@ -117,7 +124,7 @@ struct bc_sha256_ctx {
 struct bc_sha256_ctx *bc_sha256_new(void) {
   const struct bc_sodium_api *s = bc_sodium();
   if (s != NULL) {
-    size_t sz = s->crypto_hash_sha256_statebytes();
+    size_t sz = s->sha256_statebytes;
     struct bc_sha256_ctx *ctx = calloc(1, sizeof *ctx);
     void *state = calloc(1, sz);
     if (ctx != NULL && state != NULL && s->crypto_hash_sha256_init(state) == 0) {
@@ -135,7 +142,7 @@ struct bc_sha256_ctx *bc_sha256_new(void) {
   if (e == NULL) return NULL;
   struct bc_sha256_ctx *ctx = calloc(1, sizeof *ctx);
   EVP_MD_CTX *md = e->EVP_MD_CTX_new();
-  if (ctx != NULL && md != NULL && e->EVP_DigestInit_ex(md, e->EVP_sha256(), NULL) == 1) {
+  if (ctx != NULL && md != NULL && e->EVP_DigestInit_ex(md, e->md_sha256, NULL) == 1) {
     ctx->backend = e->is_boringssl ? BC_BACKEND_BORINGSSL : BC_BACKEND_OPENSSL;
     ctx->evp = e;
     ctx->inner = md;
@@ -212,26 +219,27 @@ int bc_sha256_state_init(uint8_t *state, size_t state_len) {
   memset(state, 0, state_len);
 
   const struct bc_sodium_api *s = bc_sodium();
-  if (s != NULL && s->crypto_hash_sha256_statebytes() <= SHA256_STATE_BYTES - SHA256_STATE_HEADER) {
-    uint64_t buf[31] = {0};
+  if (s != NULL && s->sha256_statebytes <= SHA256_STATE_BYTES - SHA256_STATE_HEADER) {
+    uint64_t buf[31];
+    size_t sz = s->sha256_statebytes;
     int ok = s->crypto_hash_sha256_init(buf) == 0;
     if (ok) {
       state[0] = BC_BACKEND_LIBSODIUM;
-      memcpy(state + SHA256_STATE_HEADER, buf, s->crypto_hash_sha256_statebytes());
+      memcpy(state + SHA256_STATE_HEADER, buf, sz);
     }
-    bc_volatile_zero((uint8_t *)buf, sizeof buf);
+    bc_volatile_zero((uint8_t *)buf, sz);
     return ok ? BC_OK : BC_ERR_FAILED;
   }
 
   const struct bc_evp_api *e = bc_evp_any();
   if (e == NULL) return BC_ERR_UNAVAILABLE;
-  uint64_t buf[31] = {0};
+  uint64_t buf[16];
   int ok = e->SHA256_Init(buf) == 1;
   if (ok) {
     state[0] = e->is_boringssl ? BC_BACKEND_BORINGSSL : BC_BACKEND_OPENSSL;
     memcpy(state + SHA256_STATE_HEADER, buf, 112);
   }
-  bc_volatile_zero((uint8_t *)buf, sizeof buf);
+  bc_volatile_zero((uint8_t *)buf, 112);
   return ok ? BC_OK : BC_ERR_FAILED;
 }
 
@@ -242,22 +250,22 @@ int bc_sha256_state_update(uint8_t *state, size_t state_len, const uint8_t *data
   if (state[0] == BC_BACKEND_LIBSODIUM) {
     const struct bc_sodium_api *s = bc_sodium();
     if (s == NULL) return BC_ERR_UNAVAILABLE;
-    uint64_t buf[31] = {0};
-    size_t sz = s->crypto_hash_sha256_statebytes();
+    uint64_t buf[31];
+    size_t sz = s->sha256_statebytes;
     memcpy(buf, state + SHA256_STATE_HEADER, sz);
     int ok = s->crypto_hash_sha256_update(buf, data, (unsigned long long)len) == 0;
     if (ok) memcpy(state + SHA256_STATE_HEADER, buf, sz);
-    bc_volatile_zero((uint8_t *)buf, sizeof buf);
+    bc_volatile_zero((uint8_t *)buf, sz);
     return ok ? BC_OK : BC_ERR_FAILED;
   }
 
   const struct bc_evp_api *e = state[0] == BC_BACKEND_BORINGSSL ? bc_boringssl() : bc_openssl();
   if (e == NULL) return BC_ERR_UNAVAILABLE;
-  uint64_t buf[31] = {0};
+  uint64_t buf[16];
   memcpy(buf, state + SHA256_STATE_HEADER, 112);
   int ok = e->SHA256_Update(buf, data, len) == 1;
   if (ok) memcpy(state + SHA256_STATE_HEADER, buf, 112);
-  bc_volatile_zero((uint8_t *)buf, sizeof buf);
+  bc_volatile_zero((uint8_t *)buf, 112);
   return ok ? BC_OK : BC_ERR_FAILED;
 }
 
@@ -267,25 +275,30 @@ int bc_sha256_state_sum(const uint8_t *state, size_t state_len, uint8_t *out, si
   if (state[0] == BC_BACKEND_LIBSODIUM) {
     const struct bc_sodium_api *s = bc_sodium();
     if (s == NULL) return BC_ERR_UNAVAILABLE;
-    uint64_t buf[31] = {0};
-    memcpy(buf, state + SHA256_STATE_HEADER, s->crypto_hash_sha256_statebytes());
+    uint64_t buf[31];
+    size_t sz = s->sha256_statebytes;
+    memcpy(buf, state + SHA256_STATE_HEADER, sz);
     int ok = s->crypto_hash_sha256_final(buf, out) == 0;
-    bc_volatile_zero((uint8_t *)buf, sizeof buf);
+    bc_volatile_zero((uint8_t *)buf, sz);
     return ok ? BC_OK : BC_ERR_FAILED;
   }
 
   const struct bc_evp_api *e = state[0] == BC_BACKEND_BORINGSSL ? bc_boringssl() : bc_openssl();
   if (e == NULL) return BC_ERR_UNAVAILABLE;
-  uint64_t buf[31] = {0};
+  uint64_t buf[16];
   memcpy(buf, state + SHA256_STATE_HEADER, 112);
   int ok = e->SHA256_Final(out, buf) == 1;
-  bc_volatile_zero((uint8_t *)buf, sizeof buf);
+  bc_volatile_zero((uint8_t *)buf, 112);
   return ok ? BC_OK : BC_ERR_FAILED;
 }
 
 int bc_blake3(const uint8_t *context, size_t context_len, const uint8_t *data, size_t len, uint8_t *out, size_t out_len) {
   if ((context_len != 0 && context == NULL) || (len != 0 && data == NULL) || (out_len != 0 && out == NULL)) {
     return BC_ERR_INVALID;
+  }
+  if (context_len == 0 && len <= BLAKE3_BLOCK_LEN && out_len <= 64) {
+    bc_blake3_short(data, len, out, out_len);
+    return BC_OK;
   }
   blake3_hasher hasher;
   if (context_len == 0) {
@@ -295,7 +308,10 @@ int bc_blake3(const uint8_t *context, size_t context_len, const uint8_t *data, s
   }
   if (len != 0) blake3_hasher_update(&hasher, data, len);
   blake3_hasher_finalize(&hasher, out, out_len);
-  return bc_cleanse((uint8_t *)&hasher, sizeof hasher);
+  /* Inputs up to one chunk never write cv_stack, so cleansing up to cv_stack wipes every touched byte. */
+  size_t cleanse_len = len <= BLAKE3_CHUNK_LEN ? offsetof(blake3_hasher, cv_stack) : sizeof hasher;
+  bc_volatile_zero((uint8_t *)&hasher, cleanse_len);
+  return BC_OK;
 }
 
 /* -------------------------------------------------------------------------
@@ -314,11 +330,11 @@ static int sodium_hmac_sha256_with_state(const struct bc_sodium_api *s, void *st
 static int sodium_hmac_sha256(const struct bc_sodium_api *s, const uint8_t *key, size_t key_len, const uint8_t *data,
                               size_t len, uint8_t *out) {
   uint64_t stack_state[64];
-  size_t sz = s->crypto_auth_hmacsha256_statebytes();
+  size_t sz = s->hmacsha256_statebytes;
   void *state = sz <= sizeof stack_state ? (void *)stack_state : calloc(1, sz);
   if (state == NULL) return BC_ERR_FAILED;
   int status = sodium_hmac_sha256_with_state(s, state, key, key_len, data, len, out);
-  s->sodium_memzero(state, sz);
+  bc_volatile_zero((uint8_t *)state, sz);
   if (state != (void *)stack_state) free(state);
   return status;
 }
@@ -339,7 +355,7 @@ int bc_hmac_sha256(const uint8_t *key, size_t key_len, const uint8_t *data, size
 
   const struct bc_evp_api *e = bc_evp_any();
   if (e == NULL) return BC_ERR_UNAVAILABLE;
-  return evp_hmac(e, e->EVP_sha256(), key, key_len, data, len, out, out_len);
+  return evp_hmac(e, e->md_sha256, key, key_len, data, len, out, out_len);
 }
 
 /* libsodium has no HMAC-SHA1, so dispatch starts at BoringSSL. */
@@ -348,7 +364,38 @@ int bc_hmac_sha1(const uint8_t *key, size_t key_len, const uint8_t *data, size_t
     return BC_ERR_INVALID;
   const struct bc_evp_api *e = bc_evp_any();
   if (e == NULL) return BC_ERR_UNAVAILABLE;
-  return evp_hmac(e, e->EVP_sha1(), key, key_len, data, len, out, out_len);
+
+  /* RFC 2104 over BoringSSL/OpenSSL SHA1_Init avoids OpenSSL 3 per-call EVP_MAC provider fetches. */
+  if (e->SHA1_Init != NULL) {
+    uint64_t ctx[16];
+    uint8_t kblock[64] = {0};
+    uint8_t ipad[64];
+    uint8_t opad[64];
+    uint8_t inner[SHA1_SIZE];
+    int ok = 1;
+    if (key_len > sizeof kblock) {
+      ok = e->SHA1_Init(ctx) == 1 && e->SHA1_Update(ctx, key, key_len) == 1 && e->SHA1_Final(kblock, ctx) == 1;
+    } else {
+      memcpy(kblock, key, key_len);
+    }
+    for (size_t i = 0; i < sizeof kblock; i++) {
+      ipad[i] = (uint8_t)(kblock[i] ^ 0x36u);
+      opad[i] = (uint8_t)(kblock[i] ^ 0x5cu);
+    }
+    ok = ok && e->SHA1_Init(ctx) == 1 && e->SHA1_Update(ctx, ipad, sizeof ipad) == 1 &&
+         (len == 0 || e->SHA1_Update(ctx, data, len) == 1) && e->SHA1_Final(inner, ctx) == 1 && e->SHA1_Init(ctx) == 1 &&
+         e->SHA1_Update(ctx, opad, sizeof opad) == 1 && e->SHA1_Update(ctx, inner, sizeof inner) == 1 &&
+         e->SHA1_Final(out, ctx) == 1;
+    bc_volatile_zero((uint8_t *)ctx, sizeof ctx);
+    bc_volatile_zero(kblock, sizeof kblock);
+    bc_volatile_zero(ipad, sizeof ipad);
+    bc_volatile_zero(opad, sizeof opad);
+    bc_volatile_zero(inner, sizeof inner);
+    if (!ok) bc_volatile_zero(out, out_len);
+    return ok ? BC_OK : BC_ERR_FAILED;
+  }
+
+  return evp_hmac(e, e->md_sha1, key, key_len, data, len, out, out_len);
 }
 
 int bc_hkdf_sha256(const uint8_t *salt, size_t salt_len, const uint8_t *ikm, size_t ikm_len, const uint8_t *info,
@@ -365,7 +412,7 @@ int bc_hkdf_sha256(const uint8_t *salt, size_t salt_len, const uint8_t *ikm, siz
     uint8_t prev[SHA256_SIZE];
     uint64_t stack_state[64];
     uint64_t stack_base[64];
-    size_t sz = s->crypto_auth_hmacsha256_statebytes();
+    size_t sz = s->hmacsha256_statebytes;
     void *state = sz <= sizeof stack_state ? (void *)stack_state : calloc(1, sz);
     if (state == NULL) return BC_ERR_FAILED;
 
@@ -404,14 +451,14 @@ int bc_hkdf_sha256(const uint8_t *salt, size_t salt_len, const uint8_t *ikm, siz
       }
     }
     if (base_state != NULL) {
-      s->sodium_memzero(base_state, sz);
+      bc_volatile_zero((uint8_t *)base_state, sz);
       if (base_state != (void *)stack_base) free(base_state);
     }
-    s->sodium_memzero(state, sz);
-    s->sodium_memzero(prk, sizeof prk);
-    s->sodium_memzero(prev, sizeof prev);
+    bc_volatile_zero((uint8_t *)state, sz);
+    bc_volatile_zero(prk, sizeof prk);
+    bc_volatile_zero(prev, sizeof prev);
     if (state != (void *)stack_state) free(state);
-    if (!ok) s->sodium_memzero(out, out_len);
+    if (!ok) bc_volatile_zero(out, out_len);
     return ok ? BC_OK : BC_ERR_FAILED;
   }
 
@@ -420,7 +467,7 @@ int bc_hkdf_sha256(const uint8_t *salt, size_t salt_len, const uint8_t *ikm, siz
   if (e == NULL) return BC_ERR_UNAVAILABLE;
   e->ERR_clear_error();
   if (e->is_boringssl) {
-    int ok = e->HKDF(out, out_len, e->EVP_sha256(), ikm, ikm_len, salt_len == 0 ? NULL : salt, salt_len,
+    int ok = e->HKDF(out, out_len, e->md_sha256, ikm, ikm_len, salt_len == 0 ? NULL : salt, salt_len,
                      info_len == 0 ? NULL : info, info_len) == 1;
     if (!ok) e->OPENSSL_cleanse(out, out_len);
     return ok ? BC_OK : BC_ERR_FAILED;
@@ -429,7 +476,7 @@ int bc_hkdf_sha256(const uint8_t *salt, size_t salt_len, const uint8_t *ikm, siz
   /* Priority 4: OpenSSL 3 EVP_PKEY_HKDF. */
   EVP_PKEY_CTX *ctx = e->EVP_PKEY_CTX_new_id(PKEY_HKDF, NULL);
   size_t written = out_len;
-  int ok = ctx != NULL && e->EVP_PKEY_derive_init(ctx) == 1 && e->EVP_PKEY_CTX_set_hkdf_md(ctx, e->EVP_sha256()) == 1 &&
+  int ok = ctx != NULL && e->EVP_PKEY_derive_init(ctx) == 1 && e->EVP_PKEY_CTX_set_hkdf_md(ctx, e->md_sha256) == 1 &&
            (salt_len == 0 || e->EVP_PKEY_CTX_set1_hkdf_salt(ctx, salt, (int)salt_len) == 1) &&
            e->EVP_PKEY_CTX_set1_hkdf_key(ctx, ikm, (int)ikm_len) == 1 &&
            (info_len == 0 || e->EVP_PKEY_CTX_add1_hkdf_info(ctx, info, (int)info_len) == 1) &&
@@ -641,7 +688,7 @@ int bc_hchacha20(const uint8_t *key, size_t key_len, const uint8_t *nonce, size_
   uint8_t block[64];
   int n = 0;
   EVP_CIPHER_CTX *ctx = e->EVP_CIPHER_CTX_new();
-  int ok = ctx != NULL && e->EVP_CipherInit_ex(ctx, e->EVP_chacha20(), NULL, key, nonce, 1) == 1 &&
+  int ok = ctx != NULL && e->EVP_CipherInit_ex(ctx, e->cipher_chacha20, NULL, key, nonce, 1) == 1 &&
            e->EVP_CipherUpdate(ctx, block, &n, zeros, sizeof zeros) == 1 && n == (int)sizeof block;
   e->EVP_CIPHER_CTX_free(ctx);
   for (int i = 0; ok && i < 4; i++) {
@@ -666,9 +713,9 @@ static size_t aead_key_size(uint32_t kind) {
 /* OpenSSL has no XChaCha20-Poly1305, so its callers compose that kind and never pass it here. */
 static const EVP_CIPHER *openssl_aead(const struct bc_evp_api *e, uint32_t kind) {
   switch (kind) {
-    case BC_AEAD_CHACHA20_POLY1305: return e->EVP_chacha20_poly1305();
-    case BC_AEAD_AES128_GCM: return e->EVP_aes_128_gcm();
-    case BC_AEAD_AES256_GCM: return e->EVP_aes_256_gcm();
+    case BC_AEAD_CHACHA20_POLY1305: return e->cipher_chacha20_poly1305;
+    case BC_AEAD_AES128_GCM: return e->cipher_aes_128_gcm;
+    case BC_AEAD_AES256_GCM: return e->cipher_aes_256_gcm;
     default: return NULL;
   }
 }
@@ -871,13 +918,15 @@ int bc_aes128_ctr(const uint8_t *key, size_t key_len, const uint8_t *counter, si
   if (e == NULL) return BC_ERR_UNAVAILABLE;
   if (len == 0) return BC_OK;
 
-  e->ERR_clear_error();
   int n = 0;
   EVP_CIPHER_CTX *ctx = e->EVP_CIPHER_CTX_new();
-  int ok = ctx != NULL && e->EVP_CipherInit_ex(ctx, e->EVP_aes_128_ctr(), NULL, key, counter, 1) == 1 &&
+  int ok = ctx != NULL && e->EVP_CipherInit_ex(ctx, e->cipher_aes_128_ctr, NULL, key, counter, 1) == 1 &&
            e->EVP_CipherUpdate(ctx, data, &n, data, (int)len) == 1 && (size_t)n == len;
   e->EVP_CIPHER_CTX_free(ctx);
-  if (!ok) e->OPENSSL_cleanse(data, len);
+  if (!ok) {
+    e->ERR_clear_error();
+    e->OPENSSL_cleanse(data, len);
+  }
   return ok ? BC_OK : BC_ERR_FAILED;
 }
 
@@ -890,10 +939,11 @@ int bc_aes256_block(uint32_t encrypt, const uint8_t *key, size_t key_len, uint8_
   memcpy(in, block, sizeof in);
   int n = 0;
   EVP_CIPHER_CTX *ctx = e->EVP_CIPHER_CTX_new();
-  int ok = ctx != NULL && e->EVP_CipherInit_ex(ctx, e->EVP_aes_256_ecb(), NULL, key, NULL, encrypt != 0) == 1 &&
+  int ok = ctx != NULL && e->EVP_CipherInit_ex(ctx, e->cipher_aes_256_ecb, NULL, key, NULL, encrypt != 0) == 1 &&
            e->EVP_CIPHER_CTX_set_padding(ctx, 0) == 1 && e->EVP_CipherUpdate(ctx, block, &n, in, 16) == 1 && n == 16;
   e->EVP_CIPHER_CTX_free(ctx);
-  e->OPENSSL_cleanse(in, sizeof in);
+  bc_volatile_zero(in, sizeof in);
+  if (!ok) e->ERR_clear_error();
   return ok ? BC_OK : BC_ERR_FAILED;
 }
 #else

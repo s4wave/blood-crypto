@@ -442,5 +442,34 @@ test "X-Wing IETF vector, combiner transcript binding, and all low-order X25519 
         assert (try xwing_encapsulate_deterministic(ietf_pk, Vec.filled(63, 0u8))) is .Err(.InvalidInput)
         assert (try xwing_decapsulate(ietf_seed, Vec.filled(1119, 0u8))) is .Err(.InvalidInput)
         assert (try xwing_decapsulate(ietf_seed, Vec.filled(1121, 0u8))) is .Err(.InvalidInput)
+
+        // Direct native X-Wing FFI rejects wrong output buffer lengths and keeps implicit rejection deterministic.
+        let short_pk: Vec<u8> = Vec.filled(XWING_PUBLIC_KEY_LENGTH - 1, 0u8)
+        let short_ss: Vec<u8> = Vec.filled(XWING_SHARED_SECRET_LENGTH - 1, 0u8)
+        let short_ct: Vec<u8> = Vec.filled(XWING_CIPHERTEXT_LENGTH - 1, 0u8)
+        let ok_ss: Vec<u8> = Vec.filled(XWING_SHARED_SECRET_LENGTH, 0u8)
+        let ok_ct: Vec<u8> = Vec.filled(XWING_CIPHERTEXT_LENGTH, 0u8)
+        assert Native.xwing_public(ietf_seed, mut short_pk[..]) == -2
+        assert Native.xwing_encapsulate(ietf_pk, eseed, mut short_ss[..], mut ok_ct[..]) == -2
+        assert Native.xwing_encapsulate(ietf_pk, eseed, mut ok_ss[..], mut short_ct[..]) == -2
+        assert Native.xwing_decapsulate(ietf_seed, encap.ciphertext, mut short_ss[..]) == -2
+        assert Native.xwing_decapsulate(Vec.filled(31, 0u8), encap.ciphertext, mut ok_ss[..]) == -2
+
+        // Tampering ML-KEM ciphertext inside X-Wing must yield deterministic implicit rejection matching combiner formula.
+        let bad_mlkem = encap.ciphertext.clone()
+        bad_mlkem[543] = bad_mlkem[543] ^ 0x01u8
+        let rej_a = xwing_decapsulate(ietf_seed, bad_mlkem)?
+        let rej_b = xwing_decapsulate(ietf_seed, bad_mlkem)?
+        assert rej_a == rej_b && rej_a != encap.shared_secret
+        let expanded = shake256(ietf_seed, 96)?
+        let ss_m_rej = mlkem768_decapsulate(expanded[..64], bad_mlkem[..1088])?
+        let ss_x = x25519_shared(expanded[64..], bad_mlkem[1088..])?
+        let comb: Vec<u8> = Vec.with_capacity(134)
+        comb.append_copy(ss_m_rej)
+        comb.append_copy(ss_x)
+        comb.append_copy(bad_mlkem[1088..].to_vec())
+        comb.append_copy(ietf_pk[1184..].to_vec())
+        comb.append_copy([0x5cu8, 0x2eu8, 0x2fu8, 0x2fu8, 0x5eu8, 0x5cu8])
+        assert rej_a == sha3_256(comb)?
     }
 }

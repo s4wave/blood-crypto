@@ -62,8 +62,12 @@ pub fn DtlsConnection.read(mut conn: DtlsConnection, max_bytes: u64) -> (TlsStep
     let step = tls_step(Native.dtls_read(conn.handle, mut out[..], mut read))?
     let count = read.to_u64()
 
-    // Shrink the vector to the exact number of decrypted bytes.
+    // Reuse out directly via truncate when at least half full; copy only short reads.
     if count == 0 { return (step, []) }
+    if count * 2 >= max_bytes {
+        out.truncate(count)
+        return (step, out)
+    }
     (step, out[..count].to_vec())
 }
 
@@ -83,10 +87,16 @@ pub fn DtlsConnection.export_keying_material(conn: DtlsConnection, label: str, l
 
 /// peer_certificate returns the peer's DER certificate once the handshake finishes.
 pub fn DtlsConnection.peer_certificate(conn: DtlsConnection) -> Vec<u8> needs { Native } fails { CryptoError } {
+    // Allocate a bounded DER buffer and truncate in place when well-filled.
     let der: Vec<u8> = Vec.filled(MAX_DER_LENGTH, 0u8)
     let length = std.ffi.CSize.from_u64(0)
     check(Native.dtls_peer_certificate(conn.handle, mut der[..], mut length))?
-    der[..length.to_u64()].to_vec()
+    let n = length.to_u64()
+    if n * 2 >= MAX_DER_LENGTH {
+        der.truncate(n)
+        return der
+    }
+    der[..n].to_vec()
 }
 
 /// peer_fingerprint returns the 32-byte SHA-256 fingerprint of the peer's certificate once the handshake finishes.

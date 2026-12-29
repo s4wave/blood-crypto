@@ -408,3 +408,84 @@ test "quic: zero-length stream ops, multi-chunk 32 KiB stream framing, and repea
         assert received == big_payload
     }
 }
+
+test "quic: drain address bounds, peer_certificate undersized buffers, truncated frames, and mixed peer families" {
+    provide { Native } {
+        if !has_quic() { return }
+        let client_seed = pattern(KEY_LENGTH)
+        let server_seed = counter_bytes(KEY_LENGTH)
+        let client_ext = build_der_extension(512, 41u8)
+        let server_ext = build_der_extension(256, 43u8)
+
+        let client_id = QuicIdentity.new(client_seed, client_ext)?
+        defer client_id.free()
+        let server_id = QuicIdentity.new(server_seed, server_ext)?
+        defer server_id.free()
+        let client = QuicEndpoint.new(client_id, 1200u32, false)?
+        defer client.free()
+        let server = QuicEndpoint.new(server_id, 1200u32, false)?
+        defer server.free()
+
+        // Undersized drain address buffers (< 16 B) fail with InvalidInput (-2) without writing past bounds.
+        let tiny_addr: [u8; 4] = [0xeeu8; 4]
+        let short_addr: [u8; 15] = [0xddu8; 15]
+        let alen = std.ffi.CSize.from_u64(0)
+        let port: u32 = 0
+        let out_buf: [u8; 64] = [0u8; 64]
+        let olen = std.ffi.CSize.from_u64(0)
+        assert Native.quic_drain(client.handle, mut tiny_addr[..], mut alen, mut port, mut out_buf[..], mut olen) == -2
+        assert Native.quic_drain(client.handle, mut short_addr[..], mut alen, mut port, mut out_buf[..], mut olen) == -2
+
+        // Alternate IPv4 and IPv6 garbage/truncated frames before dialing to exercise peer-cache invalidation.
+        server.feed(QUIC_TEST_CLIENT_ADDR, QUIC_TEST_CLIENT_PORT, [])?
+        server.feed(QUIC_TEST_SERVER_ADDR, QUIC_TEST_SERVER_PORT, [0xc0u8])?
+        server.feed(QUIC_TEST_CLIENT_ADDR, QUIC_TEST_CLIENT_PORT, [0xc0u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8])?
+        server.feed(QUIC_TEST_CLIENT_ADDR, QUIC_TEST_CLIENT_PORT + 1, [0x40u8, 0x01u8])?
+        server.tick()?
+
+        // Complete a handshake and feed truncated copies of real QUIC datagrams along the way.
+        let outgoing = client.dial(QUIC_TEST_SERVER_ADDR, QUIC_TEST_SERVER_PORT, 10_000)?
+        defer outgoing.free()
+        let _ = outgoing.handshake()?
+        client.tick()?
+        if client.drain()? is .Some(first_pkt) {
+            assert first_pkt.address == QUIC_TEST_SERVER_ADDR
+            assert first_pkt.port == QUIC_TEST_SERVER_PORT
+            server.feed(QUIC_TEST_CLIENT_ADDR, QUIC_TEST_CLIENT_PORT, first_pkt.data[..1])?
+            server.feed(QUIC_TEST_CLIENT_ADDR, QUIC_TEST_CLIENT_PORT, first_pkt.data[..first_pkt.data.len() / 2])?
+            server.feed(QUIC_TEST_CLIENT_ADDR, QUIC_TEST_CLIENT_PORT, first_pkt.data)?
+        }
+        let (incoming, _) = quic_accept_connection(mut client, mut server)?
+        defer incoming.free()
+        let ready = false
+        for _ in 0..512 {
+            let _ = quic_carry(mut client, mut server)?
+            if outgoing.handshake()? == .Ready && incoming.handshake()? == .Ready {
+                ready = true
+                break
+            }
+        }
+        assert ready
+
+        // Undersized key (43 B for 44 B Ed25519 SPKI) or extension buffers fail closed with Refused (-4).
+        let small_key: [u8; 43] = [0u8; 43]
+        let ok_key: [u8; 64] = [0u8; 64]
+        let small_ext: Vec<u8> = Vec.filled(server_ext.len() - 1, 0u8)
+        let ok_ext: Vec<u8> = Vec.filled(server_ext.len(), 0u8)
+        let klen = std.ffi.CSize.from_u64(0)
+        let elen = std.ffi.CSize.from_u64(0)
+        assert Native.quic_certificate(outgoing.handle, mut small_key[..], mut klen, mut ok_ext[..], mut elen) == -4
+        assert klen.to_u64() == 0 && elen.to_u64() == 0
+        assert Native.quic_certificate(outgoing.handle, mut ok_key[..], mut klen, mut small_ext[..], mut elen) == -4
+        assert klen.to_u64() == 0 && elen.to_u64() == 0
+        assert Native.quic_certificate(outgoing.handle, mut ok_key[..], mut klen, mut ok_ext[..], mut elen) == 0
+        assert klen.to_u64() == 44 && elen.to_u64() == server_ext.len()
+        assert ok_ext == server_ext
+
+        // Zero-byte stream read returns WantInput cleanly without failing.
+        let .Some(writer) = outgoing.open_stream() else { assert false; return }
+        defer writer.free()
+        let (rstep, rbuf) = writer.read(0)?
+        assert (rstep == .Ready || rstep == .WantInput) && rbuf.len() == 0
+    }
+}

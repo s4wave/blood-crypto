@@ -13,10 +13,12 @@ pub linear struct QuicEndpoint {
 
 /// new creates a QuicEndpoint with the given MTU and optional address validation.
 pub fn QuicEndpoint.new(identity: QuicIdentity, mtu: u32, validate: bool) -> QuicEndpoint needs { Native } fails { CryptoError } {
+    // Allocate the native QUIC listener and size the reusable drain buffer to the configured MTU.
     if !has_quic() { fail .Unavailable }
     let flag: u32 = if validate { 1 } else { 0 }
     let .Some(handle) = Native.quic_new(identity.handle, mtu, flag) else { fail .Failed }
-    QuicEndpoint { handle, drain_buf: Vec.filled(MAX_DATAGRAM_LENGTH, 0u8) }
+    let drain_cap = std.num.min(MAX_DATAGRAM_LENGTH, mtu.to_u64() + 64)
+    QuicEndpoint { handle, drain_buf: Vec.filled(drain_cap, 0u8) }
 }
 
 /// feed delivers a received UDP datagram into the QUIC endpoint.

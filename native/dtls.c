@@ -8,6 +8,12 @@
  */
 #include "api.h"
 
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <pthread.h>
+#endif
+
 #include <limits.h>
 #include <stdlib.h>
 #include <string.h>
@@ -52,8 +58,8 @@ struct queue {
 };
 
 struct bc_dtls_conn {
+  const struct bc_evp_api *o;
   SSL *ssl;
-  BIO_METHOD *method;
   struct queue in, out;
 };
 
@@ -103,7 +109,7 @@ static int wire_read(BIO *bio, char *out, int cap) {
   const struct bc_evp_api *o = bc_openssl_dtls();
   struct bc_dtls_conn *conn = o->BIO_get_data(bio);
   o->BIO_clear_flags(bio, BIO_FLAGS_RETRY);
-  if (cap <= 0) return 0;
+  if (cap <= 0 || conn == NULL) return 0;
   if (conn->in.head != NULL) return (int)pop(&conn->in, (uint8_t *)out, (size_t)cap);
   o->BIO_set_flags(bio, BIO_FLAG_READ | BIO_FLAG_SHOULD_RETRY);
   return -1;
@@ -113,7 +119,7 @@ static int wire_write(BIO *bio, const char *data, int len) {
   const struct bc_evp_api *o = bc_openssl_dtls();
   struct bc_dtls_conn *conn = o->BIO_get_data(bio);
   o->BIO_clear_flags(bio, BIO_FLAGS_RETRY);
-  if (len > 0) push(&conn->out, (const uint8_t *)data, (size_t)len);
+  if (len > 0 && conn != NULL) push(&conn->out, (const uint8_t *)data, (size_t)len);
   return len;
 }
 
@@ -121,6 +127,46 @@ static long wire_ctrl(BIO *bio, int command, long number, void *pointer) {
   (void)bio, (void)number, (void)pointer;
   return command == BIO_FLUSH;
 }
+
+static BIO_METHOD *dtls_bio_method;
+#ifdef _WIN32
+static INIT_ONCE dtls_bio_once = INIT_ONCE_STATIC_INIT;
+static BOOL CALLBACK init_dtls_bio_win32(PINIT_ONCE once, PVOID param, PVOID *ctx) {
+  (void)once, (void)param, (void)ctx;
+  const struct bc_evp_api *o = bc_openssl_dtls();
+  if (o != NULL) {
+    BIO_METHOD *m = o->BIO_meth_new(BIO_SOURCE_SINK, "blood-crypto datagram");
+    if (m != NULL && o->BIO_meth_set_read(m, wire_read) == 1 && o->BIO_meth_set_write(m, wire_write) == 1 &&
+        o->BIO_meth_set_ctrl(m, wire_ctrl) == 1) {
+      dtls_bio_method = m;
+    } else if (m != NULL) {
+      o->BIO_meth_free(m);
+    }
+  }
+  return TRUE;
+}
+static BIO_METHOD *get_dtls_bio_method(void) {
+  InitOnceExecuteOnce(&dtls_bio_once, init_dtls_bio_win32, NULL, NULL);
+  return dtls_bio_method;
+}
+#else
+static pthread_once_t dtls_bio_once = PTHREAD_ONCE_INIT;
+static void init_dtls_bio_posix(void) {
+  const struct bc_evp_api *o = bc_openssl_dtls();
+  if (o == NULL) return;
+  BIO_METHOD *m = o->BIO_meth_new(BIO_SOURCE_SINK, "blood-crypto datagram");
+  if (m != NULL && o->BIO_meth_set_read(m, wire_read) == 1 && o->BIO_meth_set_write(m, wire_write) == 1 &&
+      o->BIO_meth_set_ctrl(m, wire_ctrl) == 1) {
+    dtls_bio_method = m;
+  } else if (m != NULL) {
+    o->BIO_meth_free(m);
+  }
+}
+static BIO_METHOD *get_dtls_bio_method(void) {
+  (void)pthread_once(&dtls_bio_once, init_dtls_bio_posix);
+  return dtls_bio_method;
+}
+#endif
 
 static int accept_certificate(void *store, void *data) {
   (void)store, (void)data;
@@ -169,7 +215,9 @@ static int use_certificate(const struct bc_evp_api *o, SSL_CTX *ctx, const uint8
 SSL_CTX *bc_dtls_context_new(const uint8_t *cert_pem, size_t cert_len, const uint8_t *key_pem, size_t key_len,
                              const uint8_t *profiles, size_t profile_count) {
   const struct bc_evp_api *o = bc_openssl_dtls();
-  if (o == NULL || cert_len == 0 || cert_len > INT_MAX || key_len == 0 || key_len > INT_MAX) return NULL;
+  if (o == NULL || cert_pem == NULL || key_pem == NULL || (profile_count != 0 && profiles == NULL) || cert_len == 0 ||
+      cert_len > INT_MAX || key_len == 0 || key_len > INT_MAX)
+    return NULL;
   o->ERR_clear_error();
   SSL_CTX *ctx = o->SSL_CTX_new(o->DTLS_method());
   if (ctx == NULL) return NULL;
@@ -199,9 +247,8 @@ void bc_dtls_context_free(SSL_CTX *ctx) {
 
 void bc_dtls_free(struct bc_dtls_conn *conn) {
   if (conn == NULL) return;
-  const struct bc_evp_api *o = bc_openssl_dtls();
-  o->SSL_free(conn->ssl);
-  o->BIO_meth_free(conn->method);
+  const struct bc_evp_api *o = conn->o != NULL ? conn->o : bc_openssl_dtls();
+  if (o != NULL) o->SSL_free(conn->ssl);
   clear(&conn->in);
   clear(&conn->out);
   free(conn);
@@ -210,16 +257,15 @@ void bc_dtls_free(struct bc_dtls_conn *conn) {
 struct bc_dtls_conn *bc_dtls_new(SSL_CTX *ctx, uint32_t is_client, uint32_t mtu) {
   const struct bc_evp_api *o = bc_openssl_dtls();
   if (o == NULL || ctx == NULL || mtu < MIN_MTU || mtu > MAX_MTU) return NULL;
+  BIO_METHOD *method = get_dtls_bio_method();
+  if (method == NULL) return NULL;
   struct bc_dtls_conn *conn = calloc(1, sizeof *conn);
   if (conn == NULL) return NULL;
+  conn->o = o;
 
   o->ERR_clear_error();
   conn->ssl = o->SSL_new(ctx);
-  conn->method = o->BIO_meth_new(BIO_SOURCE_SINK, "blood-crypto datagram");
-  BIO *wire = NULL;
-  if (conn->ssl != NULL && conn->method != NULL && o->BIO_meth_set_read(conn->method, wire_read) == 1 &&
-      o->BIO_meth_set_write(conn->method, wire_write) == 1 && o->BIO_meth_set_ctrl(conn->method, wire_ctrl) == 1)
-    wire = o->BIO_new(conn->method);
+  BIO *wire = conn->ssl == NULL ? NULL : o->BIO_new(method);
   if (wire != NULL) {
     o->BIO_set_data(wire, conn);
     o->BIO_set_init(wire, 1);
@@ -243,37 +289,40 @@ static int outcome(const struct bc_evp_api *o, SSL *ssl, int result) {
 }
 
 int bc_dtls_handshake(struct bc_dtls_conn *conn) {
-  const struct bc_evp_api *o = bc_openssl_dtls();
+  if (conn == NULL) return BC_ERR_INVALID;
+  const struct bc_evp_api *o = conn->o;
   o->ERR_clear_error();
   return outcome(o, conn->ssl, o->SSL_do_handshake(conn->ssl));
 }
 
-int bc_dtls_version(struct bc_dtls_conn *conn) { return bc_openssl_dtls()->SSL_version(conn->ssl); }
+int bc_dtls_version(struct bc_dtls_conn *conn) { return conn == NULL ? 0 : conn->o->SSL_version(conn->ssl); }
 
 int bc_dtls_feed(struct bc_dtls_conn *conn, const uint8_t *data, size_t len) {
-  if (len > MAX_DATAGRAM) return BC_ERR_INVALID;
+  if (conn == NULL || (len != 0 && data == NULL) || len > MAX_DATAGRAM) return BC_ERR_INVALID;
   if (len != 0) push(&conn->in, data, len);
   return BC_OK;
 }
 
 /* bc_dtls_pending returns the length of the next outgoing datagram, or 0 when none is queued. */
-uint64_t bc_dtls_pending(struct bc_dtls_conn *conn) { return conn->out.head == NULL ? 0 : conn->out.head->len; }
+uint64_t bc_dtls_pending(struct bc_dtls_conn *conn) { return (conn == NULL || conn->out.head == NULL) ? 0 : conn->out.head->len; }
 
 int bc_dtls_drain(struct bc_dtls_conn *conn, uint8_t *out, size_t out_len) {
-  if (conn->out.head == NULL || out_len != conn->out.head->len) return BC_ERR_INVALID;
+  if (conn == NULL || out == NULL || conn->out.head == NULL || out_len != conn->out.head->len) return BC_ERR_INVALID;
   pop(&conn->out, out, out_len);
   return BC_OK;
 }
 
 uint64_t bc_dtls_timeout(struct bc_dtls_conn *conn) {
+  if (conn == NULL) return UINT64_MAX;
   struct timeval wait = {0, 0};
-  if (bc_openssl_dtls()->SSL_ctrl(conn->ssl, CTRL_DTLS_GET_TIMEOUT, 0, &wait) != 1) return UINT64_MAX;
+  if (conn->o->SSL_ctrl(conn->ssl, CTRL_DTLS_GET_TIMEOUT, 0, &wait) != 1) return UINT64_MAX;
   if (wait.tv_sec < 0 || wait.tv_usec < 0) return 0;
   return (uint64_t)wait.tv_sec * 1000000 + (uint64_t)wait.tv_usec;
 }
 
 int bc_dtls_tick(struct bc_dtls_conn *conn) {
-  const struct bc_evp_api *o = bc_openssl_dtls();
+  if (conn == NULL) return BC_ERR_INVALID;
+  const struct bc_evp_api *o = conn->o;
   o->ERR_clear_error();
   long result = o->SSL_ctrl(conn->ssl, CTRL_DTLS_HANDLE_TIMEOUT, 0, NULL);
   o->ERR_clear_error();
@@ -282,22 +331,24 @@ int bc_dtls_tick(struct bc_dtls_conn *conn) {
 
 /* bc_dtls_max_write returns the most plaintext that fits one datagram, or 0 before the handshake finishes. */
 uint64_t bc_dtls_max_write(struct bc_dtls_conn *conn) {
-  const struct bc_evp_api *o = bc_openssl_dtls();
+  if (conn == NULL) return 0;
+  const struct bc_evp_api *o = conn->o;
   return o->SSL_is_init_finished(conn->ssl) ? (uint64_t)o->DTLS_get_data_mtu(conn->ssl) : 0;
 }
 
 int bc_dtls_write(struct bc_dtls_conn *conn, const uint8_t *data, size_t len) {
-  const struct bc_evp_api *o = bc_openssl_dtls();
+  if (conn == NULL || (len != 0 && data == NULL)) return BC_ERR_INVALID;
+  const struct bc_evp_api *o = conn->o;
   if (!o->SSL_is_init_finished(conn->ssl)) return BC_WANT_INPUT;
-  if (len == 0 || len > bc_dtls_max_write(conn)) return BC_ERR_INVALID;
+  if (len == 0 || len > (uint64_t)o->DTLS_get_data_mtu(conn->ssl)) return BC_ERR_INVALID;
   o->ERR_clear_error();
   return outcome(o, conn->ssl, o->SSL_write(conn->ssl, data, (int)len));
 }
 
 int bc_dtls_read(struct bc_dtls_conn *conn, uint8_t *out, size_t out_len, size_t *read) {
-  const struct bc_evp_api *o = bc_openssl_dtls();
-  *read = 0;
-  if (out_len == 0 || out_len > INT_MAX) return BC_ERR_INVALID;
+  if (read != NULL) *read = 0;
+  if (conn == NULL || out == NULL || read == NULL || out_len == 0 || out_len > INT_MAX) return BC_ERR_INVALID;
+  const struct bc_evp_api *o = conn->o;
   if (!o->SSL_is_init_finished(conn->ssl)) return BC_WANT_INPUT;
   o->ERR_clear_error();
   int n = o->SSL_read(conn->ssl, out, (int)out_len);
@@ -307,7 +358,8 @@ int bc_dtls_read(struct bc_dtls_conn *conn, uint8_t *out, size_t out_len, size_t
 
 /* bc_dtls_srtp_profile returns the negotiated protection profile ID, or 0 when the peers agreed on none. */
 uint32_t bc_dtls_srtp_profile(struct bc_dtls_conn *conn) {
-  const struct bc_evp_api *o = bc_openssl_dtls();
+  if (conn == NULL) return 0;
+  const struct bc_evp_api *o = conn->o;
   if (!o->SSL_is_init_finished(conn->ssl)) return 0;
   const SRTP_PROTECTION_PROFILE *profile = o->SSL_get_selected_srtp_profile(conn->ssl);
   return profile == NULL ? 0 : (uint32_t)profile->id;
@@ -315,8 +367,8 @@ uint32_t bc_dtls_srtp_profile(struct bc_dtls_conn *conn) {
 
 /* bc_dtls_export runs the RFC 5705 exporter without a context, as RFC 5764 requires for SRTP. */
 int bc_dtls_export(struct bc_dtls_conn *conn, const uint8_t *label, size_t label_len, uint8_t *out, size_t out_len) {
-  const struct bc_evp_api *o = bc_openssl_dtls();
-  if (label_len == 0 || out_len == 0) return BC_ERR_INVALID;
+  if (conn == NULL || label == NULL || out == NULL || label_len == 0 || out_len == 0) return BC_ERR_INVALID;
+  const struct bc_evp_api *o = conn->o;
   if (!o->SSL_is_init_finished(conn->ssl)) return BC_ERR_FAILED;
   o->ERR_clear_error();
   int ok = o->SSL_export_keying_material(conn->ssl, out, out_len, (const char *)label, label_len, NULL, 0, 0) == 1;
@@ -326,8 +378,9 @@ int bc_dtls_export(struct bc_dtls_conn *conn, const uint8_t *label, size_t label
 }
 
 int bc_dtls_peer_certificate(struct bc_dtls_conn *conn, uint8_t *out, size_t out_len, size_t *written) {
-  *written = 0;
-  const struct bc_evp_api *o = bc_openssl_dtls();
+  if (written != NULL) *written = 0;
+  if (conn == NULL || out == NULL || written == NULL) return BC_ERR_INVALID;
+  const struct bc_evp_api *o = conn->o;
   if (!o->SSL_is_init_finished(conn->ssl)) return BC_ERR_FAILED;
   o->ERR_clear_error();
   X509 *cert = o->SSL_get0_peer_certificate(conn->ssl);
@@ -345,7 +398,8 @@ int bc_dtls_peer_certificate(struct bc_dtls_conn *conn, uint8_t *out, size_t out
 }
 
 int bc_dtls_shutdown(struct bc_dtls_conn *conn) {
-  const struct bc_evp_api *o = bc_openssl_dtls();
+  if (conn == NULL) return BC_ERR_INVALID;
+  const struct bc_evp_api *o = conn->o;
   o->ERR_clear_error();
   int result = o->SSL_shutdown(conn->ssl);
   o->ERR_clear_error();

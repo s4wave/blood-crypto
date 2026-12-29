@@ -10,6 +10,7 @@
 #include <string.h>
 
 #include "../blake3/blake3_impl.h"
+#include "api.h"
 
 #if defined(__x86_64__) && !defined(__wasm__) && (defined(__clang__) || defined(__GNUC__))
 #define BC_BLAKE3_X86_SIMD 1
@@ -41,15 +42,17 @@ static inline __m128i rotr12_128(__m128i x) { return _mm_xor_si128(_mm_srli_epi3
 __attribute__((target("sse4.1")))
 static inline __m128i rotr7_128(__m128i x) { return _mm_xor_si128(_mm_srli_epi32(x, 7), _mm_slli_epi32(x, 25)); }
 
+#define SHUF4_128(a, b, i0, i1, i2, i3) \
+  _mm_castps_si128(_mm_shuffle_ps(_mm_castsi128_ps(a), _mm_castsi128_ps(b), _MM_SHUFFLE(i3, i2, i1, i0)))
+
 __attribute__((target("sse4.1")))
-static inline void sse41_round(__m128i *row0, __m128i *row1, __m128i *row2, __m128i *row3, const uint32_t m[16],
-                               size_t round, __m128i shuf16, __m128i shuf8) {
-  const uint8_t *s = MSG_SCHEDULE[round];
+static inline void sse41_round_vecs(__m128i *row0, __m128i *row1, __m128i *row2, __m128i *row3, __m128i m0, __m128i m1,
+                                    __m128i m2, __m128i m3, __m128i shuf16, __m128i shuf8) {
   __m128i r0 = *row0, r1 = *row1, r2 = *row2, r3 = *row3;
 
   /* Column step */
-  __m128i mx = _mm_setr_epi32((int)m[s[0]], (int)m[s[2]], (int)m[s[4]], (int)m[s[6]]);
-  __m128i my = _mm_setr_epi32((int)m[s[1]], (int)m[s[3]], (int)m[s[5]], (int)m[s[7]]);
+  __m128i mx = SHUF4_128(m0, m1, 0, 2, 0, 2);
+  __m128i my = SHUF4_128(m0, m1, 1, 3, 1, 3);
   r0 = _mm_add_epi32(_mm_add_epi32(r0, r1), mx);
   r3 = rotr16_128(_mm_xor_si128(r3, r0), shuf16);
   r2 = _mm_add_epi32(r2, r3);
@@ -65,8 +68,8 @@ static inline void sse41_round(__m128i *row0, __m128i *row1, __m128i *row2, __m1
   r3 = _mm_shuffle_epi32(r3, _MM_SHUFFLE(2, 1, 0, 3));
 
   /* Diagonal step */
-  mx = _mm_setr_epi32((int)m[s[8]], (int)m[s[10]], (int)m[s[12]], (int)m[s[14]]);
-  my = _mm_setr_epi32((int)m[s[9]], (int)m[s[11]], (int)m[s[13]], (int)m[s[15]]);
+  mx = SHUF4_128(m2, m3, 0, 2, 0, 2);
+  my = SHUF4_128(m2, m3, 1, 3, 1, 3);
   r0 = _mm_add_epi32(_mm_add_epi32(r0, r1), mx);
   r3 = rotr16_128(_mm_xor_si128(r3, r0), shuf16);
   r2 = _mm_add_epi32(r2, r3);
@@ -88,10 +91,32 @@ static inline void sse41_round(__m128i *row0, __m128i *row1, __m128i *row2, __m1
 }
 
 __attribute__((target("sse4.1")))
+static inline void sse41_permute_msg(__m128i *pm0, __m128i *pm1, __m128i *pm2, __m128i *pm3) {
+  __m128i m0 = *pm0, m1 = *pm1, m2 = *pm2, m3 = *pm3;
+  __m128i u0 = _mm_unpacklo_epi32(m0, m1);
+  __m128i u1 = _mm_unpackhi_epi32(m0, m1);
+  __m128i u2 = _mm_unpacklo_epi32(m2, m3);
+  __m128i u3 = _mm_unpackhi_epi32(m2, m3);
+  __m128i w0 = SHUF4_128(u1, u3, 2, 3, 0, 2);
+  __m128i w_lo = SHUF4_128(u1, u0, 3, 2, 0, 1);
+  __m128i w_hi = SHUF4_128(u0, u2, 1, 2, 3, 1);
+  __m128i w2 = SHUF4_128(u0, u3, 2, 3, 2, 0);
+  __m128i w3 = SHUF4_128(u2, u0, 1, 0, 3, 2);
+  __m128i w4 = SHUF4_128(u2, u3, 2, 0, 1, 3);
+  __m128i w5 = SHUF4_128(u3, u2, 3, 1, 0, 2);
+  *pm0 = SHUF4_128(u1, w0, 0, 1, 0, 2);
+  *pm1 = SHUF4_128(w_lo, w_hi, 0, 2, 0, 2);
+  *pm2 = SHUF4_128(w2, w3, 0, 2, 0, 2);
+  *pm3 = SHUF4_128(w4, w5, 0, 2, 0, 2);
+}
+
+__attribute__((target("sse4.1")))
 static void compress_pre_sse41(__m128i rows[4], const uint32_t cv[8], const uint8_t block[BLAKE3_BLOCK_LEN],
                                uint8_t block_len, uint64_t counter, uint8_t flags) {
-  uint32_t m[16];
-  memcpy(m, block, BLAKE3_BLOCK_LEN);
+  __m128i m0 = _mm_loadu_si128((const __m128i *)(block + 0));
+  __m128i m1 = _mm_loadu_si128((const __m128i *)(block + 16));
+  __m128i m2 = _mm_loadu_si128((const __m128i *)(block + 32));
+  __m128i m3 = _mm_loadu_si128((const __m128i *)(block + 48));
   const __m128i shuf16 = _mm_setr_epi8(2, 3, 0, 1, 6, 7, 4, 5, 10, 11, 8, 9, 14, 15, 12, 13);
   const __m128i shuf8 = _mm_setr_epi8(1, 2, 3, 0, 5, 6, 7, 4, 9, 10, 11, 8, 13, 14, 15, 12);
 
@@ -100,9 +125,19 @@ static void compress_pre_sse41(__m128i rows[4], const uint32_t cv[8], const uint
   __m128i r2 = _mm_setr_epi32((int)IV[0], (int)IV[1], (int)IV[2], (int)IV[3]);
   __m128i r3 = _mm_setr_epi32((int)counter_low(counter), (int)counter_high(counter), (int)block_len, (int)flags);
 
-  for (size_t round = 0; round < 7; round++) {
-    sse41_round(&r0, &r1, &r2, &r3, m, round, shuf16, shuf8);
-  }
+  sse41_round_vecs(&r0, &r1, &r2, &r3, m0, m1, m2, m3, shuf16, shuf8);
+  sse41_permute_msg(&m0, &m1, &m2, &m3);
+  sse41_round_vecs(&r0, &r1, &r2, &r3, m0, m1, m2, m3, shuf16, shuf8);
+  sse41_permute_msg(&m0, &m1, &m2, &m3);
+  sse41_round_vecs(&r0, &r1, &r2, &r3, m0, m1, m2, m3, shuf16, shuf8);
+  sse41_permute_msg(&m0, &m1, &m2, &m3);
+  sse41_round_vecs(&r0, &r1, &r2, &r3, m0, m1, m2, m3, shuf16, shuf8);
+  sse41_permute_msg(&m0, &m1, &m2, &m3);
+  sse41_round_vecs(&r0, &r1, &r2, &r3, m0, m1, m2, m3, shuf16, shuf8);
+  sse41_permute_msg(&m0, &m1, &m2, &m3);
+  sse41_round_vecs(&r0, &r1, &r2, &r3, m0, m1, m2, m3, shuf16, shuf8);
+  sse41_permute_msg(&m0, &m1, &m2, &m3);
+  sse41_round_vecs(&r0, &r1, &r2, &r3, m0, m1, m2, m3, shuf16, shuf8);
   rows[0] = r0;
   rows[1] = r1;
   rows[2] = r2;
@@ -530,6 +565,21 @@ void blake3_hash_many(const uint8_t *const *inputs, size_t num_inputs, size_t bl
   }
 #endif
   blake3_hash_many_portable(inputs, num_inputs, blocks, key, counter, increment_counter, flags, flags_start, flags_end, out);
+}
+
+void bc_blake3_short(const uint8_t *data, size_t len, uint8_t *out, size_t out_len) {
+  if (out_len == 0) return;
+  uint8_t wide[64];
+  if (len == BLAKE3_BLOCK_LEN) {
+    blake3_compress_xof(IV, data, BLAKE3_BLOCK_LEN, 0, CHUNK_START | CHUNK_END | ROOT, wide);
+  } else {
+    uint8_t block[BLAKE3_BLOCK_LEN] = {0};
+    if (len > 0) memcpy(block, data, len);
+    blake3_compress_xof(IV, block, (uint8_t)len, 0, CHUNK_START | CHUNK_END | ROOT, wide);
+    bc_volatile_zero(block, sizeof block);
+  }
+  memcpy(out, wide, out_len);
+  bc_volatile_zero(wide, sizeof wide);
 }
 
 size_t blake3_simd_degree(void) {

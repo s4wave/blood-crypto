@@ -104,6 +104,16 @@ static int boringssl_ready;
 static struct bc_evp_api openssl_api;
 static int openssl_ready;
 
+_Atomic int bc_loaded_flag;
+const struct bc_sodium_api *bc_sodium_cached;
+const struct bc_rustls_api *bc_rustls_cached;
+const struct bc_evp_api *bc_boringssl_cached;
+const struct bc_evp_api *bc_openssl_cached;
+const struct bc_evp_api *bc_openssl_dtls_cached;
+const struct bc_evp_api *bc_openssl_quic_cached;
+const struct bc_evp_api *bc_evp_any_cached;
+const struct bc_evp_api *bc_evp_ssl_any_cached;
+
 #ifdef _WIN32
 static INIT_ONCE init_once = INIT_ONCE_STATIC_INIT;
 #else
@@ -176,6 +186,9 @@ static void load_sodium(void) {
       resolve(lib, "crypto_core_ristretto255_scalar_mul", &sodium_api.crypto_core_ristretto255_scalar_mul) &&
       resolve(lib, "crypto_core_ristretto255_scalar_invert", &sodium_api.crypto_core_ristretto255_scalar_invert);
 
+  sodium_api.sha256_statebytes = sodium_api.crypto_hash_sha256_statebytes();
+  sodium_api.hmacsha256_statebytes = sodium_api.crypto_auth_hmacsha256_statebytes();
+
   sodium_ready = 1;
 }
 
@@ -241,6 +254,18 @@ static void load_boringssl(void) {
 #undef FROM_CRYPTO
 
   (void)resolve(crypto, "CRYPTO_hchacha20", &boringssl_api.CRYPTO_hchacha20);
+  if (!(resolve(crypto, "SHA1_Init", &boringssl_api.SHA1_Init) && resolve(crypto, "SHA1_Update", &boringssl_api.SHA1_Update) &&
+        resolve(crypto, "SHA1_Final", &boringssl_api.SHA1_Final))) {
+    boringssl_api.SHA1_Init = NULL;
+    boringssl_api.SHA1_Update = NULL;
+    boringssl_api.SHA1_Final = NULL;
+  }
+  boringssl_api.md_sha1 = boringssl_api.EVP_sha1();
+  boringssl_api.md_sha256 = boringssl_api.EVP_sha256();
+  boringssl_api.md_sha512 = boringssl_api.EVP_sha512();
+  boringssl_api.cipher_aes_128_ctr = boringssl_api.EVP_aes_128_ctr();
+  boringssl_api.cipher_aes_256_ecb = boringssl_api.EVP_aes_256_ecb();
+  boringssl_api.cipher_aes_256_gcm = boringssl_api.EVP_aes_256_gcm();
   boringssl_ready = 1;
 
   void *ssl = open_first(boring_ssl_names, COUNT(boring_ssl_names));
@@ -274,6 +299,37 @@ static void load_openssl(void) {
 
   unsigned int major = openssl_api.OPENSSL_version_major();
   if (major != 3 && major != 4) return;
+  if (!(resolve(crypto, "SHA1_Init", &openssl_api.SHA1_Init) && resolve(crypto, "SHA1_Update", &openssl_api.SHA1_Update) &&
+        resolve(crypto, "SHA1_Final", &openssl_api.SHA1_Final))) {
+    openssl_api.SHA1_Init = NULL;
+    openssl_api.SHA1_Update = NULL;
+    openssl_api.SHA1_Final = NULL;
+  }
+
+  /* Pre-fetch OpenSSL 3/4 provider algorithms once so hot paths skip per-call provider lookups. */
+  EVP_MD *(*md_fetch)(void *, const char *, const char *) = NULL;
+  EVP_CIPHER *(*cipher_fetch)(void *, const char *, const char *) = NULL;
+  (void)resolve(crypto, "EVP_MD_fetch", &md_fetch);
+  (void)resolve(crypto, "EVP_CIPHER_fetch", &cipher_fetch);
+  openssl_api.md_sha1 = md_fetch != NULL ? md_fetch(NULL, "SHA1", NULL) : NULL;
+  if (openssl_api.md_sha1 == NULL) openssl_api.md_sha1 = openssl_api.EVP_sha1();
+  openssl_api.md_sha256 = md_fetch != NULL ? md_fetch(NULL, "SHA2-256", NULL) : NULL;
+  if (openssl_api.md_sha256 == NULL) openssl_api.md_sha256 = openssl_api.EVP_sha256();
+  openssl_api.md_sha512 = md_fetch != NULL ? md_fetch(NULL, "SHA2-512", NULL) : NULL;
+  if (openssl_api.md_sha512 == NULL) openssl_api.md_sha512 = openssl_api.EVP_sha512();
+  openssl_api.cipher_aes_128_ctr = cipher_fetch != NULL ? cipher_fetch(NULL, "AES-128-CTR", NULL) : NULL;
+  if (openssl_api.cipher_aes_128_ctr == NULL) openssl_api.cipher_aes_128_ctr = openssl_api.EVP_aes_128_ctr();
+  openssl_api.cipher_aes_256_ecb = cipher_fetch != NULL ? cipher_fetch(NULL, "AES-256-ECB", NULL) : NULL;
+  if (openssl_api.cipher_aes_256_ecb == NULL) openssl_api.cipher_aes_256_ecb = openssl_api.EVP_aes_256_ecb();
+  openssl_api.cipher_aes_128_gcm = cipher_fetch != NULL ? cipher_fetch(NULL, "AES-128-GCM", NULL) : NULL;
+  if (openssl_api.cipher_aes_128_gcm == NULL) openssl_api.cipher_aes_128_gcm = openssl_api.EVP_aes_128_gcm();
+  openssl_api.cipher_aes_256_gcm = cipher_fetch != NULL ? cipher_fetch(NULL, "AES-256-GCM", NULL) : NULL;
+  if (openssl_api.cipher_aes_256_gcm == NULL) openssl_api.cipher_aes_256_gcm = openssl_api.EVP_aes_256_gcm();
+  openssl_api.cipher_chacha20 = cipher_fetch != NULL ? cipher_fetch(NULL, "ChaCha20", NULL) : NULL;
+  if (openssl_api.cipher_chacha20 == NULL) openssl_api.cipher_chacha20 = openssl_api.EVP_chacha20();
+  openssl_api.cipher_chacha20_poly1305 = cipher_fetch != NULL ? cipher_fetch(NULL, "ChaCha20-Poly1305", NULL) : NULL;
+  if (openssl_api.cipher_chacha20_poly1305 == NULL) openssl_api.cipher_chacha20_poly1305 = openssl_api.EVP_chacha20_poly1305();
+  openssl_api.ERR_clear_error();
   openssl_ready = 1;
 
   void *ssl = open_first(openssl_ssl_names, COUNT(openssl_ssl_names));
@@ -304,6 +360,17 @@ static void load_all(void) {
   load_rustls();
   load_boringssl();
   load_openssl();
+  bc_sodium_cached = sodium_ready ? &sodium_api : NULL;
+  bc_rustls_cached = rustls_ready ? &rustls_api : NULL;
+  bc_boringssl_cached = boringssl_ready ? &boringssl_api : NULL;
+  bc_openssl_cached = openssl_ready ? &openssl_api : NULL;
+  bc_openssl_dtls_cached = (openssl_ready && openssl_api.has_dtls) ? &openssl_api : NULL;
+  bc_openssl_quic_cached = (openssl_ready && openssl_api.has_quic) ? &openssl_api : NULL;
+  bc_evp_any_cached = boringssl_ready ? &boringssl_api : (openssl_ready ? &openssl_api : NULL);
+  bc_evp_ssl_any_cached = (boringssl_ready && boringssl_api.has_ssl)
+                              ? &boringssl_api
+                              : ((openssl_ready && openssl_api.has_ssl) ? &openssl_api : NULL);
+  atomic_store_explicit(&bc_loaded_flag, 1, memory_order_release);
 }
 
 #ifdef _WIN32
@@ -312,52 +379,10 @@ static BOOL CALLBACK init_win32(PINIT_ONCE once, PVOID param, PVOID *ctx) {
   load_all();
   return TRUE;
 }
-static void ensure_loaded(void) { InitOnceExecuteOnce(&init_once, init_win32, NULL, NULL); }
+void bc_load_slow(void) { InitOnceExecuteOnce(&init_once, init_win32, NULL, NULL); }
 #else
-static void ensure_loaded(void) { (void)pthread_once(&init_once, load_all); }
+void bc_load_slow(void) { (void)pthread_once(&init_once, load_all); }
 #endif
-
-const struct bc_sodium_api *bc_sodium(void) {
-  ensure_loaded();
-  return sodium_ready ? &sodium_api : NULL;
-}
-
-const struct bc_rustls_api *bc_rustls(void) {
-  ensure_loaded();
-  return rustls_ready ? &rustls_api : NULL;
-}
-
-const struct bc_evp_api *bc_boringssl(void) {
-  ensure_loaded();
-  return boringssl_ready ? &boringssl_api : NULL;
-}
-
-const struct bc_evp_api *bc_openssl(void) {
-  ensure_loaded();
-  return openssl_ready ? &openssl_api : NULL;
-}
-
-const struct bc_evp_api *bc_openssl_dtls(void) {
-  const struct bc_evp_api *o = bc_openssl();
-  return o != NULL && o->has_dtls ? o : NULL;
-}
-
-const struct bc_evp_api *bc_openssl_quic(void) {
-  const struct bc_evp_api *o = bc_openssl();
-  return o != NULL && o->has_quic ? o : NULL;
-}
-
-const struct bc_evp_api *bc_evp_any(void) {
-  const struct bc_evp_api *b = bc_boringssl();
-  return b != NULL ? b : bc_openssl();
-}
-
-const struct bc_evp_api *bc_evp_ssl_any(void) {
-  const struct bc_evp_api *b = bc_boringssl();
-  if (b != NULL && b->has_ssl) return b;
-  const struct bc_evp_api *o = bc_openssl();
-  return o != NULL && o->has_ssl ? o : NULL;
-}
 
 static void *(*const volatile bc_volatile_memset)(void *, int, size_t) = memset;
 
@@ -368,7 +393,7 @@ void bc_volatile_zero(uint8_t *data, size_t len) {
 
 /* bc_available_backends returns a bitmask of loaded backends. */
 uint32_t bc_available_backends(void) {
-  ensure_loaded();
+  bc_ensure_loaded();
   uint32_t mask = 0;
   if (sodium_ready) mask |= BC_HAS_LIBSODIUM;
   if (rustls_ready) mask |= BC_HAS_RUSTLS;

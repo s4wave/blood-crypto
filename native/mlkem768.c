@@ -870,3 +870,75 @@ int bc_mlkem768_decapsulate(const uint8_t *seed, size_t seed_len, const uint8_t 
   bc_pq_free(ws, sizeof *ws);
   return BC_OK;
 }
+
+/* -------------------------------------------------------------------------
+ * Fused X-Wing hybrid KEM (ML-KEM-768 || X25519 + SHA3-256 combiner)
+ * ------------------------------------------------------------------------- */
+enum {
+  XWING_SEED_SIZE = 32,
+  XWING_ESEED_SIZE = 64,
+  XWING_PK_SIZE = MLKEM_EK_SIZE + 32,
+  XWING_CT_SIZE = MLKEM_CT_SIZE + 32,
+  XWING_SS_SIZE = 32
+};
+
+static const uint8_t xwing_label[6] = {0x5c, 0x2e, 0x2f, 0x2f, 0x5e, 0x5c};
+
+int bc_xwing_public(const uint8_t *seed, size_t seed_len, uint8_t *pk, size_t pk_len) {
+  if (seed == NULL || pk == NULL || seed_len != XWING_SEED_SIZE || pk_len != XWING_PK_SIZE) {
+    return BC_ERR_INVALID;
+  }
+  uint8_t expanded[96];
+  bc_shake256_raw(seed, XWING_SEED_SIZE, expanded, sizeof expanded);
+  int st = bc_mlkem768_public(expanded, MLKEM_SEED_SIZE, pk, MLKEM_EK_SIZE);
+  if (st == BC_OK) st = bc_x25519_public(expanded + MLKEM_SEED_SIZE, 32, pk + MLKEM_EK_SIZE, 32);
+  bc_volatile_zero(expanded, sizeof expanded);
+  if (st != BC_OK) bc_volatile_zero(pk, pk_len);
+  return st;
+}
+
+int bc_xwing_encapsulate(const uint8_t *pk, size_t pk_len, const uint8_t *seed, size_t seed_len, uint8_t *ss, size_t ss_len,
+                         uint8_t *ct, size_t ct_len) {
+  if (pk == NULL || seed == NULL || ss == NULL || ct == NULL || pk_len != XWING_PK_SIZE || seed_len != XWING_ESEED_SIZE ||
+      ss_len != XWING_SS_SIZE || ct_len != XWING_CT_SIZE) {
+    return BC_ERR_INVALID;
+  }
+  uint8_t buf[134];
+  int st = bc_mlkem768_encapsulate(pk, MLKEM_EK_SIZE, seed, 32, buf, 32, ct, MLKEM_CT_SIZE);
+  if (st == BC_OK) st = bc_x25519_public(seed + 32, 32, ct + MLKEM_CT_SIZE, 32);
+  if (st == BC_OK) st = bc_x25519_shared(seed + 32, 32, pk + MLKEM_EK_SIZE, 32, buf + 32, 32);
+  if (st == BC_OK) {
+    memcpy(buf + 64, ct + MLKEM_CT_SIZE, 32);
+    memcpy(buf + 96, pk + MLKEM_EK_SIZE, 32);
+    memcpy(buf + 128, xwing_label, sizeof xwing_label);
+    bc_sha3_256_raw(buf, sizeof buf, ss);
+  }
+  bc_volatile_zero(buf, sizeof buf);
+  if (st != BC_OK) {
+    bc_volatile_zero(ss, ss_len);
+    bc_volatile_zero(ct, ct_len);
+  }
+  return st;
+}
+
+int bc_xwing_decapsulate(const uint8_t *seed, size_t seed_len, const uint8_t *ct, size_t ct_len, uint8_t *ss, size_t ss_len) {
+  if (seed == NULL || ct == NULL || ss == NULL || seed_len != XWING_SEED_SIZE || ct_len != XWING_CT_SIZE ||
+      ss_len != XWING_SS_SIZE) {
+    return BC_ERR_INVALID;
+  }
+  uint8_t expanded[96];
+  uint8_t buf[134];
+  bc_shake256_raw(seed, XWING_SEED_SIZE, expanded, sizeof expanded);
+  int st = bc_mlkem768_decapsulate(expanded, MLKEM_SEED_SIZE, ct, MLKEM_CT_SIZE, buf, 32);
+  if (st == BC_OK) st = bc_x25519_public(expanded + MLKEM_SEED_SIZE, 32, buf + 96, 32);
+  if (st == BC_OK) st = bc_x25519_shared(expanded + MLKEM_SEED_SIZE, 32, ct + MLKEM_CT_SIZE, 32, buf + 32, 32);
+  bc_volatile_zero(expanded, sizeof expanded);
+  if (st == BC_OK) {
+    memcpy(buf + 64, ct + MLKEM_CT_SIZE, 32);
+    memcpy(buf + 128, xwing_label, sizeof xwing_label);
+    bc_sha3_256_raw(buf, sizeof buf, ss);
+  }
+  bc_volatile_zero(buf, sizeof buf);
+  if (st != BC_OK) bc_volatile_zero(ss, ss_len);
+  return st;
+}

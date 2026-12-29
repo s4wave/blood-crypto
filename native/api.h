@@ -161,6 +161,8 @@ struct bc_sodium_api {
   int has_xchacha;
   int has_aes256gcm;
   int has_ristretto;
+  size_t sha256_statebytes;
+  size_t hmacsha256_statebytes;
 };
 
 /* -------------------------------------------------------------------------
@@ -545,23 +547,85 @@ struct bc_evp_api {
   BC_QUIC_CRYPTO_FUNCTIONS(BC_FIELD)
   BC_QUIC_SSL_FUNCTIONS(BC_FIELD)
   void (*CRYPTO_hchacha20)(uint8_t *, const uint8_t *, const uint8_t *);
+  int (*SHA1_Init)(void *);
+  int (*SHA1_Update)(void *, const void *, size_t);
+  int (*SHA1_Final)(unsigned char *, void *);
+  const EVP_MD *md_sha1;
+  const EVP_MD *md_sha256;
+  const EVP_MD *md_sha512;
+  const EVP_CIPHER *cipher_aes_128_ctr;
+  const EVP_CIPHER *cipher_aes_256_ecb;
+  const EVP_CIPHER *cipher_aes_128_gcm;
+  const EVP_CIPHER *cipher_aes_256_gcm;
+  const EVP_CIPHER *cipher_chacha20;
+  const EVP_CIPHER *cipher_chacha20_poly1305;
   ASN1_OBJECT *quic_ext_oid;
 #undef BC_FIELD
 };
 
+#ifndef __wasm__
+#include <stdatomic.h>
+
+/* Populates all backend tables once under pthread_once / InitOnceExecuteOnce. */
+void bc_load_slow(void);
+
+extern _Atomic int bc_loaded_flag;
+extern const struct bc_sodium_api *bc_sodium_cached;
+extern const struct bc_rustls_api *bc_rustls_cached;
+extern const struct bc_evp_api *bc_boringssl_cached;
+extern const struct bc_evp_api *bc_openssl_cached;
+extern const struct bc_evp_api *bc_openssl_dtls_cached;
+extern const struct bc_evp_api *bc_openssl_quic_cached;
+extern const struct bc_evp_api *bc_evp_any_cached;
+extern const struct bc_evp_api *bc_evp_ssl_any_cached;
+
+static inline void bc_ensure_loaded(void) {
+  if (!atomic_load_explicit(&bc_loaded_flag, memory_order_acquire)) bc_load_slow();
+}
+
 /* Accessors for each backend; NULL when that backend is not installed. */
-const struct bc_sodium_api *bc_sodium(void);
-const struct bc_rustls_api *bc_rustls(void);
-const struct bc_evp_api *bc_boringssl(void);
-const struct bc_evp_api *bc_openssl(void);
-const struct bc_evp_api *bc_openssl_dtls(void);
-const struct bc_evp_api *bc_openssl_quic(void);
+static inline const struct bc_sodium_api *bc_sodium(void) {
+  bc_ensure_loaded();
+  return bc_sodium_cached;
+}
+
+static inline const struct bc_rustls_api *bc_rustls(void) {
+  bc_ensure_loaded();
+  return bc_rustls_cached;
+}
+
+static inline const struct bc_evp_api *bc_boringssl(void) {
+  bc_ensure_loaded();
+  return bc_boringssl_cached;
+}
+
+static inline const struct bc_evp_api *bc_openssl(void) {
+  bc_ensure_loaded();
+  return bc_openssl_cached;
+}
+
+static inline const struct bc_evp_api *bc_openssl_dtls(void) {
+  bc_ensure_loaded();
+  return bc_openssl_dtls_cached;
+}
+
+static inline const struct bc_evp_api *bc_openssl_quic(void) {
+  bc_ensure_loaded();
+  return bc_openssl_quic_cached;
+}
 
 /* Returns BoringSSL if available, else OpenSSL, else NULL. */
-const struct bc_evp_api *bc_evp_any(void);
+static inline const struct bc_evp_api *bc_evp_any(void) {
+  bc_ensure_loaded();
+  return bc_evp_any_cached;
+}
 
 /* Returns BoringSSL with SSL if available, else OpenSSL with SSL, else NULL. */
-const struct bc_evp_api *bc_evp_ssl_any(void);
+static inline const struct bc_evp_api *bc_evp_ssl_any(void) {
+  bc_ensure_loaded();
+  return bc_evp_ssl_any_cached;
+}
+#endif
 
 /* Key type NIDs differ between BoringSSL (948/949) and OpenSSL 3 (1034/1087). */
 static inline int bc_nid_ed25519(const struct bc_evp_api *e) { return e->is_boringssl ? 949 : 1087; }
@@ -569,6 +633,22 @@ static inline int bc_nid_x25519(const struct bc_evp_api *e) { return e->is_borin
 
 /* Non-elided memory zeroing that always works, even with no backend loaded. */
 void bc_volatile_zero(uint8_t *data, size_t len);
+
+/* Single-block unkeyed BLAKE3 fast path (len <= 64, out_len <= 64) for native and wasm32. */
+void bc_blake3_short(const uint8_t *data, size_t len, uint8_t *out, size_t out_len);
+
+/* Cross-module X25519 and post-quantum hybrid X-Wing entrypoints (native and wasm32). */
+int bc_x25519_public(const uint8_t *key, size_t key_len, uint8_t *out, size_t out_len);
+int bc_x25519_shared(const uint8_t *key, size_t key_len, const uint8_t *peer, size_t peer_len, uint8_t *out, size_t out_len);
+int bc_mlkem768_public(const uint8_t *seed, size_t seed_len, uint8_t *ek, size_t ek_len);
+int bc_mlkem768_encapsulate(const uint8_t *ek, size_t ek_len, const uint8_t *m, size_t m_len, uint8_t *ss, size_t ss_len,
+                            uint8_t *ct, size_t ct_len);
+int bc_mlkem768_decapsulate(const uint8_t *seed, size_t seed_len, const uint8_t *ct, size_t ct_len, uint8_t *ss,
+                            size_t ss_len);
+int bc_xwing_public(const uint8_t *seed, size_t seed_len, uint8_t *pk, size_t pk_len);
+int bc_xwing_encapsulate(const uint8_t *pk, size_t pk_len, const uint8_t *seed, size_t seed_len, uint8_t *ss, size_t ss_len,
+                         uint8_t *ct, size_t ct_len);
+int bc_xwing_decapsulate(const uint8_t *seed, size_t seed_len, const uint8_t *ct, size_t ct_len, uint8_t *ss, size_t ss_len);
 
 /* PEM password callback that refuses encrypted keys, so OpenSSL never prompts on a terminal. */
 int bc_refuse_password(char *buffer, int size, int writing, void *data);

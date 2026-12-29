@@ -329,6 +329,10 @@ int bc_blake3(const uint8_t *context, size_t context_len, const uint8_t *data, s
   if ((context_len != 0 && context == NULL) || (len != 0 && data == NULL) || (out_len != 0 && out == NULL)) {
     return BC_ERR_INVALID;
   }
+  if (context_len == 0 && len <= BLAKE3_BLOCK_LEN && out_len <= 64) {
+    bc_blake3_short(data, len, out, out_len);
+    return BC_OK;
+  }
   blake3_hasher hasher;
   if (context_len == 0) {
     blake3_hasher_init(&hasher);
@@ -337,7 +341,8 @@ int bc_blake3(const uint8_t *context, size_t context_len, const uint8_t *data, s
   }
   if (len != 0) blake3_hasher_update(&hasher, data, len);
   blake3_hasher_finalize(&hasher, out, out_len);
-  bc_volatile_zero((uint8_t *)&hasher, sizeof hasher);
+  size_t cleanse_len = len <= BLAKE3_CHUNK_LEN ? offsetof(blake3_hasher, cv_stack) : sizeof hasher;
+  bc_volatile_zero((uint8_t *)&hasher, cleanse_len);
   return BC_OK;
 }
 

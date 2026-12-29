@@ -156,7 +156,7 @@ static int evp_outcome(const struct bc_evp_api *e, SSL *ssl, int result) {
  * Public TLS FFI
  * ------------------------------------------------------------------------- */
 struct bc_tls_ctx *bc_tls_client_new(const uint8_t *roots, size_t roots_len) {
-  if (roots_len == 0 || roots_len > INT_MAX) return NULL;
+  if (roots == NULL || roots_len == 0 || roots_len > INT_MAX) return NULL;
 
   /* Priority 1: rustls-ffi. */
   const struct bc_rustls_api *r = bc_rustls();
@@ -233,7 +233,7 @@ struct bc_tls_ctx *bc_tls_client_new(const uint8_t *roots, size_t roots_len) {
 }
 
 struct bc_tls_ctx *bc_tls_server_new(const uint8_t *chain, size_t chain_len, const uint8_t *key, size_t key_len) {
-  if (chain_len == 0 || chain_len > INT_MAX || key_len == 0 || key_len > INT_MAX) return NULL;
+  if (chain == NULL || key == NULL || chain_len == 0 || chain_len > INT_MAX || key_len == 0 || key_len > INT_MAX) return NULL;
 
   /* Priority 1: rustls-ffi. */
   const struct bc_rustls_api *r = bc_rustls();
@@ -321,7 +321,7 @@ void bc_tls_context_free(struct bc_tls_ctx *ctx) {
 }
 
 struct bc_tls_conn *bc_tls_connection_new(struct bc_tls_ctx *ctx, const uint8_t *name, size_t name_len) {
-  if (ctx == NULL) return NULL;
+  if (ctx == NULL || (name_len != 0 && name == NULL)) return NULL;
   char host[MAX_NAME + 1];
   if (name_len != 0 && !copy_name(name, name_len, host)) return NULL;
 
@@ -418,7 +418,7 @@ int bc_tls_version(struct bc_tls_conn *conn) {
 }
 
 int bc_tls_feed(struct bc_tls_conn *conn, const uint8_t *data, size_t len) {
-  if (conn == NULL || len > INT_MAX) return BC_ERR_INVALID;
+  if (conn == NULL || (len != 0 && data == NULL) || len > INT_MAX) return BC_ERR_INVALID;
   if (len == 0) return BC_OK;
   if (conn->backend == BC_BACKEND_RUSTLS) {
     return buf_append(&conn->rx_buf, &conn->rx_len, &conn->rx_cap, data, len) ? BC_OK : BC_ERR_FAILED;
@@ -438,7 +438,7 @@ uint64_t bc_tls_pending(struct bc_tls_conn *conn) {
 }
 
 int bc_tls_drain(struct bc_tls_conn *conn, uint8_t *out, size_t out_len) {
-  if (conn == NULL || out_len > INT_MAX) return BC_ERR_INVALID;
+  if (conn == NULL || (out_len != 0 && out == NULL) || out_len > INT_MAX) return BC_ERR_INVALID;
   if (out_len == 0) return BC_OK;
   if (conn->backend == BC_BACKEND_RUSTLS) {
     rustls_pump_tx(conn);
@@ -453,7 +453,7 @@ int bc_tls_drain(struct bc_tls_conn *conn, uint8_t *out, size_t out_len) {
 }
 
 int bc_tls_write(struct bc_tls_conn *conn, const uint8_t *data, size_t len) {
-  if (conn == NULL || len > INT_MAX) return BC_ERR_INVALID;
+  if (conn == NULL || (len != 0 && data == NULL) || len > INT_MAX) return BC_ERR_INVALID;
   if (len == 0) return BC_OK;
   if (conn->backend == BC_BACKEND_RUSTLS) {
     const struct bc_rustls_api *r = bc_rustls();
@@ -477,8 +477,8 @@ int bc_tls_write(struct bc_tls_conn *conn, const uint8_t *data, size_t len) {
 }
 
 int bc_tls_read(struct bc_tls_conn *conn, uint8_t *out, size_t out_len, size_t *read) {
-  *read = 0;
-  if (conn == NULL || out_len > INT_MAX) return BC_ERR_INVALID;
+  if (read != NULL) *read = 0;
+  if (conn == NULL || read == NULL || (out_len != 0 && out == NULL) || out_len > INT_MAX) return BC_ERR_INVALID;
   if (conn->backend == BC_BACKEND_RUSTLS) {
     const struct bc_rustls_api *r = bc_rustls();
     rustls_connection *rc = (rustls_connection *)conn->inner;
@@ -576,10 +576,14 @@ static int write_pem_pair(const struct bc_evp_api *e, X509 *cert, EVP_PKEY *pkey
 int bc_tls_self_signed(const uint8_t *seed, size_t seed_len, const uint8_t *name, size_t name_len, uint32_t days,
                        uint8_t *cert_out, size_t cert_out_len, size_t *cert_written, uint8_t *key_out, size_t key_out_len,
                        size_t *key_written) {
+  if (cert_written != NULL) *cert_written = 0;
+  if (key_written != NULL) *key_written = 0;
   const struct bc_evp_api *e = bc_evp_any();
   char host[MAX_NAME + 1];
   if (e == NULL) return BC_ERR_UNAVAILABLE;
-  if (seed_len != 32 || days == 0 || days > 3650 || !copy_name(name, name_len, host)) return BC_ERR_INVALID;
+  if (seed == NULL || name == NULL || cert_out == NULL || cert_written == NULL || key_out == NULL || key_written == NULL ||
+      seed_len != 32 || days == 0 || days > 3650 || !copy_name(name, name_len, host))
+    return BC_ERR_INVALID;
 
   e->ERR_clear_error();
   EVP_PKEY *pkey = e->EVP_PKEY_new_raw_private_key(bc_nid_ed25519(e), NULL, seed, seed_len);
@@ -595,9 +599,12 @@ int bc_tls_self_signed(const uint8_t *seed, size_t seed_len, const uint8_t *name
 /* A WebRTC peer checks the certificate's fingerprint instead of its name, so this certificate has no extensions. */
 int bc_ecdsa_self_signed(uint32_t days, uint8_t *cert_out, size_t cert_out_len, size_t *cert_written, uint8_t *key_out,
                          size_t key_out_len, size_t *key_written) {
+  if (cert_written != NULL) *cert_written = 0;
+  if (key_written != NULL) *key_written = 0;
   const struct bc_evp_api *o = bc_openssl();
   if (o == NULL) return BC_ERR_UNAVAILABLE;
-  if (days == 0 || days > 3650) return BC_ERR_INVALID;
+  if (cert_out == NULL || cert_written == NULL || key_out == NULL || key_written == NULL || days == 0 || days > 3650)
+    return BC_ERR_INVALID;
 
   o->ERR_clear_error();
   EVP_PKEY *pkey = o->EVP_PKEY_Q_keygen(NULL, NULL, "EC", "P-256");
@@ -612,10 +619,10 @@ int bc_ecdsa_self_signed(uint32_t days, uint8_t *cert_out, size_t cert_out_len, 
 }
 
 int bc_certificate_der(const uint8_t *pem, size_t pem_len, uint8_t *out, size_t out_len, size_t *written) {
-  *written = 0;
+  if (written != NULL) *written = 0;
   const struct bc_evp_api *o = bc_openssl();
   if (o == NULL) return BC_ERR_UNAVAILABLE;
-  if (pem_len == 0 || pem_len > INT_MAX) return BC_ERR_INVALID;
+  if (pem == NULL || out == NULL || written == NULL || pem_len == 0 || pem_len > INT_MAX) return BC_ERR_INVALID;
 
   o->ERR_clear_error();
   BIO *in = o->BIO_new_mem_buf(pem, (int)pem_len);
