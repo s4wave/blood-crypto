@@ -497,3 +497,278 @@ test "key and scalar bounds, and Shamir share counts" {
         assert (try shamir_recover(zero_ids, vals)) is .Err(.Refused)
     }
 }
+
+test "AEAD NIST SP 800-38D, RFC 8439, XChaCha20, AES-128-CTR KATs and Wycheproof rejections" {
+    provide { Native } {
+        // NIST SP 800-38D AES-128-GCM Test Cases 1 and 4, and AES-256-GCM Test Cases 13 and 16.
+        let zero16 = Vec.filled(16, 0u8)
+        let zero32 = Vec.filled(32, 0u8)
+        let zero12 = Vec.filled(12, 0u8)
+        assert to_hex(Aead.Aes128Gcm.seal(zero16, zero12, [], [])?) == "58e2fccefa7e3061367f1d57a4e7455a"
+        assert to_hex(Aead.Aes256Gcm.seal(zero32, zero12, [], [])?) == "530f8afbc74536b9a963b4f1c4cb738b"
+
+        let gcm_k128 = std.enc.hex_decode_vec("feffe9928665731c6d6a8f9467308308")?
+        let gcm_k256 = std.enc.hex_decode_vec("feffe9928665731c6d6a8f9467308308feffe9928665731c6d6a8f9467308308")?
+        let gcm_iv = std.enc.hex_decode_vec("cafebabefacedbaddecaf888")?
+        let gcm_pt = std.enc.hex_decode_vec(
+            "d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a721c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b39"
+        )?
+        let gcm_aad = std.enc.hex_decode_vec("feedfacedeadbeeffeedfacedeadbeefabaddad2")?
+
+        let tc4_sealed = Aead.Aes128Gcm.seal(gcm_k128, gcm_iv, gcm_aad, gcm_pt)?
+        assert to_hex(tc4_sealed) ==
+            "42831ec2217774244b7221b784d0d49ce3aa212f2c02a4e035c17e2329aca12e21d514b25466931c7d8f6a5aac84aa051ba30b396a0aac973d58e0915bc94fbc3221a5db94fae95ae7121a47"
+        assert Aead.Aes128Gcm.open(gcm_k128, gcm_iv, gcm_aad, tc4_sealed)? == gcm_pt
+
+        let tc16_sealed = Aead.Aes256Gcm.seal(gcm_k256, gcm_iv, gcm_aad, gcm_pt)?
+        assert to_hex(tc16_sealed) ==
+            "522dc1f099567d07f47f37a32a84427d643a8cdcbfe5c0c97598a2bd2555d1aa8cb08e48590dbb3da7b08b1056828838c5f61e6393ba7a0abcc9f66276fc6ece0f4e1768cddf8853bb2d551b"
+        assert Aead.Aes256Gcm.open(gcm_k256, gcm_iv, gcm_aad, tc16_sealed)? == gcm_pt
+
+        // RFC 8439 Section 2.8.2 ChaCha20-Poly1305 and draft-irtf-cfrg-xchacha Section A.3.1 KATs.
+        let cc_key = std.enc.hex_decode_vec("808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f")?
+        let cc_nonce = std.enc.hex_decode_vec("070000004041424344454647")?
+        let cc_aad = std.enc.hex_decode_vec("50515253c0c1c2c3c4c5c6c7")?
+        let cc_pt = std.bytes.of_str(
+            "Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it."
+        )
+        let rfc8439 = Aead.ChaCha20Poly1305.seal(cc_key, cc_nonce, cc_aad, cc_pt)?
+        assert to_hex(rfc8439[..64]) ==
+            "d31a8d34648e60db7b86afbc53ef7ec2a4aded51296e08fea9e2b5a736ee62d63dbea45e8ca9671282fafb69da92728b1a71de0a9e060b2905d6a5b67ecd3b36"
+        assert to_hex(rfc8439[64..]) ==
+            "92ddbd7f2d778b8c9803aee328091b58fab324e4fad675945585808b4831d7bc3ff4def08e4b7a9de576d26586cec64b61161ae10b594f09e26a7e902ecbd0600691"
+        assert Aead.ChaCha20Poly1305.open(cc_key, cc_nonce, cc_aad, rfc8439)? == cc_pt
+
+        let xcc_nonce = std.enc.hex_decode_vec("404142434445464748494a4b4c4d4e4f5051525354555657")?
+        let xcc_sealed = Aead.XChaCha20Poly1305.seal(cc_key, xcc_nonce, cc_aad, cc_pt)?
+        assert to_hex(xcc_sealed[..64]) ==
+            "bd6d179d3e83d43b9576579493c0e939572a1700252bfaccbed2902c21396cbb731c7f1b0b4aa6440bf3a82f4eda7e39ae64c6708c54c216cb96b72e1213b452"
+        assert to_hex(xcc_sealed[64..]) ==
+            "2f8c9ba40db5d945b11b69b982c1bb9e3f3fac2bc369488f76b2383565d3fff921f9664c97637da9768812f615c68b13b52ec0875924c1c7987947deafd8780acf49"
+        assert Aead.XChaCha20Poly1305.open(cc_key, xcc_nonce, cc_aad, xcc_sealed)? == cc_pt
+
+        // NIST SP 800-38A Section F.5.1 AES-128-CTR vector and 32-bit counter wraparound round-trip.
+        let ctr_key = std.enc.hex_decode_vec("2b7e151628aed2a6abf7158809cf4f3c")?
+        let ctr_iv = std.enc.hex_decode_vec("f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff")?
+        let ctr_buf = std.enc.hex_decode_vec(
+            "6bc1bee22e409f96e93d7e117393172aae2d8a571e03ac9c9eb76fac45af8e5130c81c46a35ce411e5fbc1191a0a52eff69f2445df4f9b17ad2b417be66c3710"
+        )?
+        aes128_ctr(ctr_key, ctr_iv, mut ctr_buf[..])?
+        assert to_hex(ctr_buf) ==
+            "874d6191b620e3261bef6864990db6ce9806f66b7970fdff8617187bb9fffdff5ae4df3edbd5d35e5b4f09020db03eab1e031dda2fbe03d1792170a0f3009cee"
+        let wrap_iv = std.enc.hex_decode_vec("00112233445566778899aabbffffffff")?
+        let wrap_buf = pattern(48)
+        let wrap_orig = wrap_buf.clone()
+        aes128_ctr(ctr_key, wrap_iv, mut wrap_buf[..])?
+        assert wrap_buf != wrap_orig
+        aes128_ctr(ctr_key, wrap_iv, mut wrap_buf[..])?
+        assert wrap_buf == wrap_orig
+
+        // Wycheproof adversarial mutations across all four AEAD ciphers: ct, tag, aad, nonce, key, and lengths.
+        for cipher in [Aead.ChaCha20Poly1305, Aead.Aes256Gcm, Aead.XChaCha20Poly1305, Aead.Aes128Gcm] {
+            let k = if cipher == .Aes128Gcm { gcm_k128 } else { cc_key }
+            let n = if cipher == .XChaCha20Poly1305 { xcc_nonce } else { gcm_iv }
+            let pt = pattern(33)
+            let sealed = cipher.seal(k, n, gcm_aad, pt)?
+            assert cipher.open(k, n, gcm_aad, sealed)? == pt
+
+            let bad_ct_tail = sealed.clone()
+            bad_ct_tail[pt.len() - 1] = bad_ct_tail[pt.len() - 1] ^ 1u8
+            assert (try cipher.open(k, n, gcm_aad, bad_ct_tail)) is .Err(.Refused)
+
+            let bad_tag_first = sealed.clone()
+            bad_tag_first[pt.len()] = bad_tag_first[pt.len()] ^ 1u8
+            assert (try cipher.open(k, n, gcm_aad, bad_tag_first)) is .Err(.Refused)
+
+            let bad_tag_last = sealed.clone()
+            bad_tag_last[sealed.len() - 1] = bad_tag_last[sealed.len() - 1] ^ 0x80u8
+            assert (try cipher.open(k, n, gcm_aad, bad_tag_last)) is .Err(.Refused)
+
+            let bad_aad_bit = gcm_aad.clone()
+            bad_aad_bit[0] = bad_aad_bit[0] ^ 1u8
+            assert (try cipher.open(k, n, bad_aad_bit, sealed)) is .Err(.Refused)
+            let bad_aad_ext = gcm_aad.clone()
+            bad_aad_ext.push(0u8)
+            assert (try cipher.open(k, n, bad_aad_ext, sealed)) is .Err(.Refused)
+
+            let bad_nonce = n.clone()
+            bad_nonce[n.len() - 1] = bad_nonce[n.len() - 1] ^ 1u8
+            assert (try cipher.open(k, bad_nonce, gcm_aad, sealed)) is .Err(.Refused)
+
+            let bad_key = k.clone()
+            bad_key[k.len() - 1] = bad_key[k.len() - 1] ^ 1u8
+            assert (try cipher.open(bad_key, n, gcm_aad, sealed)) is .Err(.Refused)
+
+            // Truncated ciphertext and off-by-one key/nonce lengths fail with InvalidInput.
+            assert (try cipher.open(k, n, gcm_aad, [])) is .Err(.InvalidInput)
+            assert (try cipher.open(k, n, gcm_aad, sealed[..15])) is .Err(.InvalidInput)
+            assert (try cipher.seal(k[..k.len() - 1], n, gcm_aad, pt)) is .Err(.InvalidInput)
+            assert (try cipher.seal(k, n[..n.len() - 1], gcm_aad, pt)) is .Err(.InvalidInput)
+        }
+    }
+}
+
+test "Ed25519 RFC 8032 / Wycheproof malleability and X25519 low-order point rejections" {
+    provide { Native } {
+        // RFC 8032 Section 7.1 Tests 2 and 3.
+        let s2 = std.enc.hex_decode_vec("4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb")?
+        let pk2 = ed25519_public(s2)?
+        assert to_hex(pk2) == "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c"
+        let sig2 = ed25519_sign(s2, [0x72u8])?
+        assert to_hex(sig2) ==
+            "92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00"
+        ed25519_verify(pk2, [0x72u8], sig2)?
+
+        let s3 = std.enc.hex_decode_vec("c5aa8df43f9f837bedb7442f31dcb7b166d38535076f094b85ce3a2e0b4458f7")?
+        let pk3 = ed25519_public(s3)?
+        assert to_hex(pk3) == "fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025"
+        let sig3 = ed25519_sign(s3, [0xafu8, 0x82u8])?
+        assert to_hex(sig3) ==
+            "6291d657deec24024827e69c3abe01a30ce548a284743a445e3680d7db5ac3ac18ff9b538d16f290ae67f760984dc6594a7c15e9716ed28dc027beceea1ec40a"
+        ed25519_verify(pk3, [0xafu8, 0x82u8], sig3)?
+
+        // Wycheproof Ed25519 malleability: S + L (little-endian), S = L, and S = 2^256 - 1 must be refused.
+        let order_l = std.enc.hex_decode_vec("edd3f55c1a631258d69cf7a2def9de1400000000000000000000000000000010")?
+        let malleable = sig2.clone()
+        let carry: u32 = 0
+        for i in 0..32 {
+            let sum = malleable[32 + i].to_u32() + order_l[i].to_u32() + carry
+            malleable[32 + i] = (sum & 0xffu32).to_u8()
+            carry = sum >> 8
+        }
+        assert carry == 0
+        assert (try ed25519_verify(pk2, [0x72u8], malleable)) is .Err(.Refused)
+
+        let sig_s_eq_l = sig2.clone()
+        for i in 0..32 { sig_s_eq_l[32 + i] = order_l[i] }
+        assert (try ed25519_verify(pk2, [0x72u8], sig_s_eq_l)) is .Err(.Refused)
+
+        let sig_s_ff = sig2.clone()
+        for i in 0..32 { sig_s_ff[32 + i] = 0xffu8 }
+        assert (try ed25519_verify(pk2, [0x72u8], sig_s_ff)) is .Err(.Refused)
+
+        // Small-order and non-canonical Ed25519 public keys must refuse forged signatures.
+        let id_pt = std.enc.hex_decode_vec("0100000000000000000000000000000000000000000000000000000000000000")?
+        let ord2_pt = std.enc.hex_decode_vec("ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f")?
+        let noncanon_pk = std.enc.hex_decode_vec("edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f")?
+        let forged_zero = Vec.filled(64, 0u8)
+        forged_zero[0] = 0x01u8
+        assert (try ed25519_verify(id_pt, [], forged_zero)) is .Err(.Refused)
+        assert (try ed25519_verify(ord2_pt, [], forged_zero)) is .Err(.Refused)
+        assert (try ed25519_verify(noncanon_pk, [], sig2)) is .Err(.Refused)
+        assert (try ed25519_to_x25519(id_pt)) is .Err(.Refused)
+
+        // Wycheproof X25519 low-order points (orders 1, 2, 4, 8 and high-bit variants) must all be refused.
+        let alice_sk = std.enc.hex_decode_vec("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a")?
+        let bob_sk = std.enc.hex_decode_vec("5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb")?
+        let bob_pk = x25519_public(bob_sk)?
+        let bob_pk_hi = bob_pk.clone()
+        bob_pk_hi[31] = bob_pk_hi[31] | 0x80u8
+        assert x25519_shared(alice_sk, bob_pk_hi)? == x25519_shared(alice_sk, bob_pk)?
+
+        let low_order_x25519 = [
+            "0000000000000000000000000000000000000000000000000000000000000000",
+            "0100000000000000000000000000000000000000000000000000000000000000",
+            "e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b800",
+            "5f9c95bca3508c24b1d0b1559c83ef5b04445cc4581c8e86d8224eddd09f1157",
+            "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+            "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+            "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+            "0000000000000000000000000000000000000000000000000000000000000080",
+            "0100000000000000000000000000000000000000000000000000000000000080",
+            "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+            "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+            "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+        ]
+        for pt_hex in low_order_x25519 {
+            let pt = std.enc.hex_decode_vec(pt_hex)?
+            assert (try x25519_shared(alice_sk, pt)) is .Err(.Refused)
+        }
+    }
+}
+
+test "X.509 certificate validation and TLS 1.3 adversarial rejections" {
+    provide { Native } {
+        let seed = pattern(KEY_LENGTH)
+
+        // Reject invalid hostnames (empty, space, SAN injection, control char, > 253 bytes) and bad days/seed.
+        assert (try tls_self_signed(seed, "", 7)) is .Err(.InvalidInput)
+        assert (try tls_self_signed(seed, "bad host", 7)) is .Err(.InvalidInput)
+        assert (try tls_self_signed(seed, "localhost,DNS:evil.example", 7)) is .Err(.InvalidInput)
+        assert (try tls_self_signed(seed, "host\nname", 7)) is .Err(.InvalidInput)
+        let host_254 = std.bytes.to_str(Vec.filled(254, 0x61u8))?
+        assert (try tls_self_signed(seed, host_254, 7)) is .Err(.InvalidInput)
+        assert (try tls_self_signed(seed, "localhost", 0)) is .Err(.InvalidInput)
+        assert (try tls_self_signed(seed, "localhost", 3651)) is .Err(.InvalidInput)
+        assert (try tls_self_signed(seed[..31], "localhost", 7)) is .Err(.InvalidInput)
+
+        // Valid max-length 253-byte hostname and fingerprint parsing fail-closed checks.
+        let host_253 = std.bytes.to_str(Vec.filled(253, 0x61u8))?
+        let max_cert = tls_self_signed(seed, host_253, 3650)?
+        assert certificate_fingerprint(max_cert.certificate_pem)?.len() == SHA256_LENGTH
+        assert (try certificate_fingerprint([])) is .Err(.InvalidInput)
+        assert (try certificate_fingerprint(std.bytes.of_str("not-a-pem"))) is .Err(.InvalidInput)
+        assert (try certificate_fingerprint(max_cert.certificate_pem[..32])) is .Err(.InvalidInput)
+
+        // TLS 1.3 client must refuse a wrong SNI hostname and an untrusted server root.
+        let cert_a = tls_self_signed(seed, "alpha.example", 7)?
+        let cert_b = tls_self_signed(counter_bytes(KEY_LENGTH), "alpha.example", 7)?
+        for case_id in [0u32, 1u32] {
+            let roots = if case_id == 0 { cert_a.certificate_pem } else { cert_b.certificate_pem }
+            let target_host = if case_id == 0 { "beta.example" } else { "alpha.example" }
+            let server_cfg = TlsServerConfig.new(cert_a.certificate_pem, cert_a.key_pem)?
+            defer server_cfg.free()
+            let server = server_cfg.accept()?
+            defer server.free()
+            let client_cfg = TlsClientConfig.new(roots)?
+            defer client_cfg.free()
+            let client = client_cfg.connect(target_host)?
+            defer client.free()
+
+            let refused = false
+            for _ in 0..16 {
+                let cs = try client.handshake()
+                if cs is .Err(.Refused) {
+                    refused = true
+                    break
+                }
+                let to_s = client.drain()?
+                if to_s.len() > 0 { server.feed(to_s)? }
+                let ss = try server.handshake()
+                if ss is .Err(.Refused) {
+                    refused = true
+                    break
+                }
+                let to_c = server.drain()?
+                if to_c.len() > 0 { client.feed(to_c)? }
+            }
+            assert refused
+        }
+
+        // Tampered TLS 1.3 application record must be refused, and clean shutdown yields Closed.
+        let s_cfg = TlsServerConfig.new(cert_a.certificate_pem, cert_a.key_pem)?
+        defer s_cfg.free()
+        let srv = s_cfg.accept()?
+        defer srv.free()
+        let c_cfg = TlsClientConfig.new(cert_a.certificate_pem)?
+        defer c_cfg.free()
+        let cli = c_cfg.connect("alpha.example")?
+        defer cli.free()
+        for _ in 0..16 {
+            let cs = cli.handshake()?
+            let to_s = cli.drain()?
+            if to_s.len() > 0 { srv.feed(to_s)? }
+            let ss = srv.handshake()?
+            let to_c = srv.drain()?
+            if to_c.len() > 0 { cli.feed(to_c)? }
+            if cs == .Ready && ss == .Ready { break }
+        }
+        assert cli.write(std.bytes.of_str("secret-frame"))? == .Ready
+        let wire = cli.drain()?
+        assert wire.len() > 20
+        let tampered_wire = wire.clone()
+        tampered_wire[wire.len() - 1] = tampered_wire[wire.len() - 1] ^ 1u8
+        srv.feed(tampered_wire)?
+        assert (try srv.read(64)) is .Err(.Refused)
+    }
+}

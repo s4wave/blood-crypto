@@ -30,11 +30,8 @@ pub const XWING_CIPHERTEXT_LENGTH: u64 = 1120
 /// XWING_SHARED_SECRET_LENGTH is the 32-byte X-Wing shared secret length.
 pub const XWING_SHARED_SECRET_LENGTH: u64 = 32
 
-/// XWING_EXPANDED_SEED_LENGTH is the 96-byte SHAKE256 seed expansion length (64 ML-KEM-768 + 32 X25519).
-priv const XWING_EXPANDED_SEED_LENGTH: u64 = 96
-
-/// XWING_COMBINER_INPUT_LENGTH is the 134-byte SHA3-256 input length for the X-Wing combiner.
-priv const XWING_COMBINER_INPUT_LENGTH: u64 = 134
+/// XWING_LABEL is the 6-byte domain separator "\.//^\" from draft-connolly-cfrg-xwing-kem.
+priv const XWING_LABEL: [u8; 6] = [0x5cu8, 0x2eu8, 0x2fu8, 0x2fu8, 0x5eu8, 0x5cu8]
 
 /// KemEncapsulation holds the 32-byte shared secret and ciphertext produced by KEM encapsulation.
 pub struct KemEncapsulation {
@@ -52,6 +49,9 @@ pub struct XWingKeyPair {
     pub public_key: Vec<u8>
 }
 
+/// copy_slice copies every byte of src into the prefix of dst.
+priv fn copy_slice(mut dst: [u8], src: [u8]) { for i in 0..src.len() { dst[i] = src[i] } }
+
 /// mlkem768_public derives the 1184-byte FIPS 203 ML-KEM-768 encapsulation key from a 64-byte seed.
 pub fn mlkem768_public(seed: [u8]) -> Vec<u8> needs { Native } fails { CryptoError } {
     let out: Vec<u8> = Vec.filled(MLKEM768_PUBLIC_KEY_LENGTH, 0u8)
@@ -61,7 +61,15 @@ pub fn mlkem768_public(seed: [u8]) -> Vec<u8> needs { Native } fails { CryptoErr
 
 /// mlkem768_encapsulate generates a fresh 32-byte shared secret and 1088-byte ciphertext for public_key.
 pub fn mlkem768_encapsulate(public_key: [u8]) -> KemEncapsulation needs { Native } fails { CryptoError } {
-    let m = random_bytes(MLKEM768_ENCAPSULATION_SEED_LENGTH)?
+    // Draw 32 bytes of encapsulation randomness on the stack, encapsulate, and cleanse before returning.
+    let m: [u8; 32] = [0u8; 32]
+    let rand_status = Native.random(mut m[..])
+    if rand_status != 0 {
+        cleanse(mut m[..])
+        check(rand_status)?
+    }
+
+    // Delegate to deterministic encapsulation and always wipe the ephemeral seed.
     let res = try mlkem768_encapsulate_deterministic(public_key, m)
     cleanse(mut m[..])
     match res {
@@ -85,28 +93,6 @@ pub fn mlkem768_decapsulate(seed: [u8], ciphertext: [u8]) -> Vec<u8> needs { Nat
     out
 }
 
-/// push_bytes appends every byte of src to dst.
-priv fn push_bytes(mut dst: Vec<u8>, src: [u8]) { for b in src { dst.push(b) } }
-
-/// xwing_combiner computes SHA3-256(ss_m || ss_x || ct_x || pk_x || "\.//^\") per draft-connolly-cfrg-xwing-kem.
-priv fn xwing_combiner(ss_m: [u8], ss_x: [u8], ct_x: [u8], pk_x: [u8]) -> Vec<u8> needs { Native } fails { CryptoError } {
-    // Concatenate the two component shared secrets, X25519 transcript, and 6-byte X-Wing label.
-    let buf: Vec<u8> = Vec.with_capacity(XWING_COMBINER_INPUT_LENGTH)
-    push_bytes(mut buf, ss_m)
-    push_bytes(mut buf, ss_x)
-    push_bytes(mut buf, ct_x)
-    push_bytes(mut buf, pk_x)
-    push_bytes(mut buf, [0x5cu8, 0x2eu8, 0x2fu8, 0x2fu8, 0x5eu8, 0x5cu8])
-
-    // Hash with SHA3-256 and wipe the intermediate secret buffer.
-    let res = try sha3_256(buf)
-    cleanse(mut buf[..])
-    match res {
-        .Ok(shared) => shared
-        .Err(err) => fail err
-    }
-}
-
 /// xwing_generate creates a fresh random 32-byte X-Wing seed and derives its 1216-byte public key.
 pub fn xwing_generate() -> XWingKeyPair needs { Native } fails { CryptoError } {
     let seed = random_bytes(XWING_SEED_LENGTH)?
@@ -122,31 +108,36 @@ pub fn xwing_generate() -> XWingKeyPair needs { Native } fails { CryptoError } {
 
 /// xwing_public derives the 1216-byte X-Wing encapsulation key (ML-KEM-768 || X25519) from a 32-byte seed.
 pub fn xwing_public(seed: [u8]) -> Vec<u8> needs { Native } fails { CryptoError } {
-    // Expand the 32-byte X-Wing seed with SHAKE256 into ML-KEM-768 and X25519 seeds.
+    // Expand the 32-byte X-Wing seed with SHAKE256 into a 96-byte stack buffer.
     if seed.len() != XWING_SEED_LENGTH { fail .InvalidInput }
-    let expanded = shake256(seed, XWING_EXPANDED_SEED_LENGTH)?
-    let mlkem_res = try mlkem768_public(expanded[..MLKEM768_SEED_LENGTH])
-    let x25519_res = try x25519_public(expanded[MLKEM768_SEED_LENGTH..])
-    cleanse(mut expanded[..])
+    let expanded: [u8; 96] = [0u8; 96]
+    let shake_status = Native.shake256(seed, mut expanded[..])
+    if shake_status != 0 {
+        cleanse(mut expanded[..])
+        check(shake_status)?
+    }
 
-    // Concatenate the component public keys once both derivations succeed.
-    let ek_m = match mlkem_res {
-        .Ok(val) => val
-        .Err(err) => fail err
-    }
-    let pk_x = match x25519_res {
-        .Ok(val) => val
-        .Err(err) => fail err
-    }
-    let out: Vec<u8> = Vec.with_capacity(XWING_PUBLIC_KEY_LENGTH)
-    out.append_copy(ek_m)
-    out.append_copy(pk_x)
+    // Derive both public keys directly into the single output buffer and wipe the expanded seed.
+    let out: Vec<u8> = Vec.filled(XWING_PUBLIC_KEY_LENGTH, 0u8)
+    let mlkem_status = Native.mlkem768_public(expanded[..MLKEM768_SEED_LENGTH], mut out[..MLKEM768_PUBLIC_KEY_LENGTH])
+    let x25519_status = Native.x25519_public(expanded[MLKEM768_SEED_LENGTH..], mut out[MLKEM768_PUBLIC_KEY_LENGTH..])
+    cleanse(mut expanded[..])
+    check(mlkem_status)?
+    check(x25519_status)?
     out
 }
 
 /// xwing_encapsulate generates a fresh 32-byte shared secret and 1120-byte X-Wing ciphertext for public_key.
 pub fn xwing_encapsulate(public_key: [u8]) -> KemEncapsulation needs { Native } fails { CryptoError } {
-    let eseed = random_bytes(XWING_ENCAPSULATION_SEED_LENGTH)?
+    // Draw 64 bytes of ephemeral encapsulation randomness on the stack.
+    let eseed: [u8; 64] = [0u8; 64]
+    let rand_status = Native.random(mut eseed[..])
+    if rand_status != 0 {
+        cleanse(mut eseed[..])
+        check(rand_status)?
+    }
+
+    // Encapsulate deterministically and always cleanse the temporary randomness.
     let res = try xwing_encapsulate_deterministic(public_key, eseed)
     cleanse(mut eseed[..])
     match res {
@@ -157,7 +148,7 @@ pub fn xwing_encapsulate(public_key: [u8]) -> KemEncapsulation needs { Native } 
 
 /// xwing_encapsulate_deterministic encapsulates to public_key using a 64-byte seed (mlkem_m || x25519_eph_sk).
 pub fn xwing_encapsulate_deterministic(public_key: [u8], seed: [u8]) -> KemEncapsulation needs { Native } fails { CryptoError } {
-    // Validate input lengths and split the peer key and encapsulation seed into ML-KEM-768 and X25519 parts.
+    // Validate input lengths and slice the peer key and encapsulation seed into component parts.
     if public_key.len() != XWING_PUBLIC_KEY_LENGTH || seed.len() != XWING_ENCAPSULATION_SEED_LENGTH {
         fail .InvalidInput
     }
@@ -166,85 +157,67 @@ pub fn xwing_encapsulate_deterministic(public_key: [u8], seed: [u8]) -> KemEncap
     let m_seed = seed[..MLKEM768_ENCAPSULATION_SEED_LENGTH]
     let eph_sk = seed[MLKEM768_ENCAPSULATION_SEED_LENGTH..]
 
-    // Encapsulate to ML-KEM-768 and compute the ephemeral X25519 public key and shared secret.
-    let mlkem_encap = mlkem768_encapsulate_deterministic(ek_m, m_seed)?
-    let ct_x = match try x25519_public(eph_sk) {
-        .Ok(val) => val
-        .Err(err) => {
-            cleanse(mut mlkem_encap.shared_secret[..])
-            fail err
-        }
+    // Write component ciphertexts into ciphertext and component secrets into the 134-byte combiner buffer.
+    let ciphertext: Vec<u8> = Vec.filled(XWING_CIPHERTEXT_LENGTH, 0u8)
+    let buf: [u8; 134] = [0u8; 134]
+    let mlkem_status = Native.mlkem768_encapsulate(ek_m, m_seed, mut buf[0..32], mut ciphertext[..MLKEM768_CIPHERTEXT_LENGTH])
+    if mlkem_status != 0 {
+        cleanse(mut buf[..])
+        check(mlkem_status)?
     }
-    let ss_x = match try x25519_shared(eph_sk, pk_x) {
-        .Ok(val) => val
-        .Err(err) => {
-            cleanse(mut mlkem_encap.shared_secret[..])
-            fail err
-        }
+    let pk_status = Native.x25519_public(eph_sk, mut ciphertext[MLKEM768_CIPHERTEXT_LENGTH..])
+    let ss_status = Native.x25519_shared(eph_sk, pk_x, mut buf[32..64])
+    if pk_status != 0 || ss_status != 0 {
+        cleanse(mut buf[..])
+        check(pk_status)?
+        check(ss_status)?
     }
 
-    // Combine both shared secrets and pack the hybrid ciphertext, cleansing intermediate secrets.
-    let shared_res = try xwing_combiner(mlkem_encap.shared_secret, ss_x, ct_x, pk_x)
-    cleanse(mut mlkem_encap.shared_secret[..])
-    cleanse(mut ss_x[..])
-    let shared_secret = match shared_res {
-        .Ok(val) => val
-        .Err(err) => fail err
-    }
-    let ciphertext: Vec<u8> = Vec.with_capacity(XWING_CIPHERTEXT_LENGTH)
-    ciphertext.append_copy(mlkem_encap.ciphertext)
-    ciphertext.append_copy(ct_x)
+    // Finish the SHA3-256 combiner input (ss_m || ss_x || ct_x || pk_x || label) and cleanse secrets.
+    copy_slice(mut buf[64..96], ciphertext[MLKEM768_CIPHERTEXT_LENGTH..])
+    copy_slice(mut buf[96..128], pk_x)
+    copy_slice(mut buf[128..134], XWING_LABEL)
+    let shared_secret: Vec<u8> = Vec.filled(XWING_SHARED_SECRET_LENGTH, 0u8)
+    let hash_status = Native.sha3_256(buf, mut shared_secret[..])
+    cleanse(mut buf[..])
+    check(hash_status)?
     KemEncapsulation { shared_secret, ciphertext }
 }
 
 /// xwing_decapsulate recovers the 32-byte X-Wing shared secret from a 32-byte seed and 1120-byte ciphertext.
 pub fn xwing_decapsulate(seed: [u8], ciphertext: [u8]) -> Vec<u8> needs { Native } fails { CryptoError } {
-    // Validate input lengths, split ciphertext, and expand the private seed.
+    // Validate input lengths, split ciphertext, and expand the private seed on the stack.
     if seed.len() != XWING_SEED_LENGTH || ciphertext.len() != XWING_CIPHERTEXT_LENGTH {
         fail .InvalidInput
     }
     let ct_m = ciphertext[..MLKEM768_CIPHERTEXT_LENGTH]
     let ct_x = ciphertext[MLKEM768_CIPHERTEXT_LENGTH..]
-    let expanded = shake256(seed, XWING_EXPANDED_SEED_LENGTH)?
-    let mlkem_seed = expanded[..MLKEM768_SEED_LENGTH]
-    let sk_x = expanded[MLKEM768_SEED_LENGTH..]
+    let expanded: [u8; 96] = [0u8; 96]
+    let shake_status = Native.shake256(seed, mut expanded[..])
+    if shake_status != 0 {
+        cleanse(mut expanded[..])
+        check(shake_status)?
+    }
 
-    // Decapsulate ML-KEM-768 and derive the X25519 public key and shared secret before cleansing the expanded seed.
-    let ss_m_res = try mlkem768_decapsulate(mlkem_seed, ct_m)
-    let pk_x_res = try x25519_public(sk_x)
-    let ss_x_res = try x25519_shared(sk_x, ct_x)
+    // Compute ss_m, pk_x, and ss_x directly into the 134-byte combiner buffer and wipe expanded.
+    let buf: [u8; 134] = [0u8; 134]
+    let mlkem_status = Native.mlkem768_decapsulate(expanded[..MLKEM768_SEED_LENGTH], ct_m, mut buf[0..32])
+    let pk_status = Native.x25519_public(expanded[MLKEM768_SEED_LENGTH..], mut buf[96..128])
+    let ss_status = Native.x25519_shared(expanded[MLKEM768_SEED_LENGTH..], ct_x, mut buf[32..64])
     cleanse(mut expanded[..])
-
-    // Unwrap component results, cleansing any partial secret material on failure.
-    let ss_m = match ss_m_res {
-        .Ok(val) => val
-        .Err(err) => {
-            if ss_x_res is .Ok(ss_x_tmp) { cleanse(mut ss_x_tmp[..]) }
-            fail err
-        }
-    }
-    let pk_x = match pk_x_res {
-        .Ok(val) => val
-        .Err(err) => {
-            cleanse(mut ss_m[..])
-            if ss_x_res is .Ok(ss_x_tmp) { cleanse(mut ss_x_tmp[..]) }
-            fail err
-        }
-    }
-    let ss_x = match ss_x_res {
-        .Ok(val) => val
-        .Err(err) => {
-            cleanse(mut ss_m[..])
-            fail err
-        }
+    if mlkem_status != 0 || pk_status != 0 || ss_status != 0 {
+        cleanse(mut buf[..])
+        check(mlkem_status)?
+        check(pk_status)?
+        check(ss_status)?
     }
 
-    // Run the X-Wing SHA3-256 combiner and cleanse component shared secrets.
-    let shared_res = try xwing_combiner(ss_m, ss_x, ct_x, pk_x)
-    cleanse(mut ss_m[..])
-    cleanse(mut ss_x[..])
-    match shared_res {
-        .Ok(shared) => shared
-        .Err(err) => fail err
-    }
+    // Finish the SHA3-256 combiner input, hash into shared_secret, and cleanse all secret material.
+    copy_slice(mut buf[64..96], ct_x)
+    copy_slice(mut buf[128..134], XWING_LABEL)
+    let shared_secret: Vec<u8> = Vec.filled(XWING_SHARED_SECRET_LENGTH, 0u8)
+    let hash_status = Native.sha3_256(buf, mut shared_secret[..])
+    cleanse(mut buf[..])
+    check(hash_status)?
+    shared_secret
 }

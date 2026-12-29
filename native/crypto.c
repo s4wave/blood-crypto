@@ -30,6 +30,7 @@ enum {
  * ------------------------------------------------------------------------- */
 int bc_random(uint8_t *out, size_t out_len) {
   if (out_len == 0) return BC_OK;
+  if (out == NULL) return BC_ERR_INVALID;
   const struct bc_sodium_api *s = bc_sodium();
   if (s != NULL) {
     s->randombytes_buf(out, out_len);
@@ -49,6 +50,7 @@ int bc_random(uint8_t *out, size_t out_len) {
 
 int bc_cleanse(uint8_t *data, size_t len) {
   if (len == 0) return BC_OK;
+  if (data == NULL) return BC_ERR_INVALID;
   const struct bc_sodium_api *s = bc_sodium();
   if (s != NULL) {
     s->sodium_memzero(data, len);
@@ -67,6 +69,7 @@ int bc_cleanse(uint8_t *data, size_t len) {
 int bc_constant_time_eq(const uint8_t *a, size_t a_len, const uint8_t *b, size_t b_len) {
   if (a_len != b_len) return 0;
   if (a_len == 0) return 1;
+  if (a == NULL || b == NULL) return 0;
   const struct bc_sodium_api *s = bc_sodium();
   if (s != NULL) return s->sodium_memcmp(a, b, a_len) == 0 ? 1 : 0;
   const struct bc_evp_api *e = bc_evp_any();
@@ -226,7 +229,7 @@ int bc_sha256_state_init(uint8_t *state, size_t state_len) {
 }
 
 int bc_sha256_state_update(uint8_t *state, size_t state_len, const uint8_t *data, size_t len) {
-  if (state_len != SHA256_STATE_BYTES) return BC_ERR_INVALID;
+  if (state == NULL || state_len != SHA256_STATE_BYTES || (len != 0 && data == NULL)) return BC_ERR_INVALID;
   if (len == 0) return BC_OK;
 
   if (state[0] == BC_BACKEND_LIBSODIUM) {
@@ -237,6 +240,7 @@ int bc_sha256_state_update(uint8_t *state, size_t state_len, const uint8_t *data
     memcpy(buf, state + SHA256_STATE_HEADER, sz);
     int ok = s->crypto_hash_sha256_update(buf, data, (unsigned long long)len) == 0;
     if (ok) memcpy(state + SHA256_STATE_HEADER, buf, sz);
+    bc_volatile_zero((uint8_t *)buf, sizeof buf);
     return ok ? BC_OK : BC_ERR_FAILED;
   }
 
@@ -246,25 +250,30 @@ int bc_sha256_state_update(uint8_t *state, size_t state_len, const uint8_t *data
   memcpy(buf, state + SHA256_STATE_HEADER, 112);
   int ok = e->SHA256_Update(buf, data, len) == 1;
   if (ok) memcpy(state + SHA256_STATE_HEADER, buf, 112);
+  bc_volatile_zero((uint8_t *)buf, sizeof buf);
   return ok ? BC_OK : BC_ERR_FAILED;
 }
 
 int bc_sha256_state_sum(const uint8_t *state, size_t state_len, uint8_t *out, size_t out_len) {
-  if (state_len != SHA256_STATE_BYTES || out_len != SHA256_SIZE) return BC_ERR_INVALID;
+  if (state == NULL || out == NULL || state_len != SHA256_STATE_BYTES || out_len != SHA256_SIZE) return BC_ERR_INVALID;
 
   if (state[0] == BC_BACKEND_LIBSODIUM) {
     const struct bc_sodium_api *s = bc_sodium();
     if (s == NULL) return BC_ERR_UNAVAILABLE;
     uint64_t buf[31] = {0};
     memcpy(buf, state + SHA256_STATE_HEADER, s->crypto_hash_sha256_statebytes());
-    return s->crypto_hash_sha256_final(buf, out) == 0 ? BC_OK : BC_ERR_FAILED;
+    int ok = s->crypto_hash_sha256_final(buf, out) == 0;
+    bc_volatile_zero((uint8_t *)buf, sizeof buf);
+    return ok ? BC_OK : BC_ERR_FAILED;
   }
 
   const struct bc_evp_api *e = state[0] == BC_BACKEND_BORINGSSL ? bc_boringssl() : bc_openssl();
   if (e == NULL) return BC_ERR_UNAVAILABLE;
   uint64_t buf[31] = {0};
   memcpy(buf, state + SHA256_STATE_HEADER, 112);
-  return e->SHA256_Final(out, buf) == 1 ? BC_OK : BC_ERR_FAILED;
+  int ok = e->SHA256_Final(out, buf) == 1;
+  bc_volatile_zero((uint8_t *)buf, sizeof buf);
+  return ok ? BC_OK : BC_ERR_FAILED;
 }
 
 int bc_blake3(const uint8_t *context, size_t context_len, const uint8_t *data, size_t len, uint8_t *out, size_t out_len) {
@@ -282,19 +291,26 @@ int bc_blake3(const uint8_t *context, size_t context_len, const uint8_t *data, s
 /* -------------------------------------------------------------------------
  * HMAC-SHA256, HMAC-SHA1, HKDF-SHA256 (RFC 5869), scrypt (RFC 7914)
  * ------------------------------------------------------------------------- */
-static int sodium_hmac_sha256(const struct bc_sodium_api *s, const uint8_t *key, size_t key_len, const uint8_t *data,
-                              size_t len, uint8_t *out) {
-  size_t sz = s->crypto_auth_hmacsha256_statebytes();
-  void *state = calloc(1, sz);
-  if (state == NULL) return BC_ERR_FAILED;
+static int sodium_hmac_sha256_with_state(const struct bc_sodium_api *s, void *state, const uint8_t *key, size_t key_len,
+                                         const uint8_t *data, size_t len, uint8_t *out) {
   const uint8_t *k = key_len == 0 ? (const uint8_t *)"" : key;
   const uint8_t *d = len == 0 ? (const uint8_t *)"" : data;
   int ok = s->crypto_auth_hmacsha256_init(state, k, key_len) == 0 &&
            (len == 0 || s->crypto_auth_hmacsha256_update(state, d, (unsigned long long)len) == 0) &&
            s->crypto_auth_hmacsha256_final(state, out) == 0;
-  s->sodium_memzero(state, sz);
-  free(state);
   return ok ? BC_OK : BC_ERR_FAILED;
+}
+
+static int sodium_hmac_sha256(const struct bc_sodium_api *s, const uint8_t *key, size_t key_len, const uint8_t *data,
+                              size_t len, uint8_t *out) {
+  uint64_t stack_state[64];
+  size_t sz = s->crypto_auth_hmacsha256_statebytes();
+  void *state = sz <= sizeof stack_state ? (void *)stack_state : calloc(1, sz);
+  if (state == NULL) return BC_ERR_FAILED;
+  int status = sodium_hmac_sha256_with_state(s, state, key, key_len, data, len, out);
+  s->sodium_memzero(state, sz);
+  if (state != (void *)stack_state) free(state);
+  return status;
 }
 
 static int evp_hmac(const struct bc_evp_api *e, const EVP_MD *md, const uint8_t *key, size_t key_len, const uint8_t *data,
@@ -333,13 +349,14 @@ int bc_hkdf_sha256(const uint8_t *salt, size_t salt_len, const uint8_t *ikm, siz
     static const uint8_t zeros[SHA256_SIZE];
     uint8_t prk[SHA256_SIZE];
     uint8_t prev[SHA256_SIZE];
+    uint64_t stack_state[64];
     size_t sz = s->crypto_auth_hmacsha256_statebytes();
-    void *state = calloc(1, sz);
+    void *state = sz <= sizeof stack_state ? (void *)stack_state : calloc(1, sz);
     if (state == NULL) return BC_ERR_FAILED;
 
     const uint8_t *eff_salt = salt_len == 0 ? zeros : salt;
     size_t eff_salt_len = salt_len == 0 ? sizeof zeros : salt_len;
-    int ok = sodium_hmac_sha256(s, eff_salt, eff_salt_len, ikm, ikm_len, prk) == BC_OK;
+    int ok = sodium_hmac_sha256_with_state(s, state, eff_salt, eff_salt_len, ikm, ikm_len, prk) == BC_OK;
 
     size_t pos = 0;
     uint8_t counter = 1;
@@ -359,7 +376,7 @@ int bc_hkdf_sha256(const uint8_t *salt, size_t salt_len, const uint8_t *ikm, siz
     s->sodium_memzero(state, sz);
     s->sodium_memzero(prk, sizeof prk);
     s->sodium_memzero(prev, sizeof prev);
-    free(state);
+    if (state != (void *)stack_state) free(state);
     if (!ok) s->sodium_memzero(out, out_len);
     return ok ? BC_OK : BC_ERR_FAILED;
   }

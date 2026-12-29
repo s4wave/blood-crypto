@@ -255,3 +255,82 @@ test "quic: extension size boundaries from 106 bytes to 24 KiB and fail-closed r
         assert Native.quic_identity_new(client_seed[..31], [1u8, 2u8, 3u8]) is .None
     }
 }
+
+test "quic: adversarial datagrams, invalid endpoint parameters, stream reset, and close propagation" {
+    provide { Native } {
+        if !has_quic() { return }
+        let client_seed = pattern(KEY_LENGTH)
+        let server_seed = counter_bytes(KEY_LENGTH)
+        let client_ext = build_der_extension(512, 19u8)
+        let server_ext = build_der_extension(512, 23u8)
+
+        let client_id = QuicIdentity.new(client_seed, client_ext)?
+        defer client_id.free()
+        let server_id = QuicIdentity.new(server_seed, server_ext)?
+        defer server_id.free()
+
+        // Invalid MTU bounds must fail closed.
+        match try QuicEndpoint.new(client_id, 1199u32, false) {
+            .Ok(ep) => { ep.free(); assert false }
+            .Err(err) => assert err == .Failed
+        }
+        match try QuicEndpoint.new(client_id, 65528u32, false) {
+            .Ok(ep) => { ep.free(); assert false }
+            .Err(err) => assert err == .Failed
+        }
+
+        let client = QuicEndpoint.new(client_id, 1200u32, false)?
+        defer client.free()
+        let server = QuicEndpoint.new(server_id, 1200u32, false)?
+        defer server.free()
+
+        // Repeated empty drains reuse the endpoint buffer cleanly and return None.
+        assert client.drain()? is .None
+        assert client.drain()? is .None
+
+        // Invalid peer address lengths and port > 65535 fail with InvalidInput.
+        assert (try server.feed([127u8, 0u8, 0u8], 443u32, [1u8, 2u8])) is .Err(.InvalidInput)
+        assert (try server.feed(Vec.filled(15, 0u8), 443u32, [1u8, 2u8])) is .Err(.InvalidInput)
+        assert (try server.feed(QUIC_TEST_CLIENT_ADDR, 65536u32, [1u8, 2u8])) is .Err(.InvalidInput)
+
+        // Malformed garbage UDP datagrams fed before dialing are safely ignored.
+        server.feed(QUIC_TEST_CLIENT_ADDR, QUIC_TEST_CLIENT_PORT, [0xffu8, 0x00u8, 0xdeu8, 0xadu8])?
+        server.feed(QUIC_TEST_CLIENT_ADDR, QUIC_TEST_CLIENT_PORT, Vec.filled(1200, 0xc3u8))?
+        server.tick()?
+        match server.accept() {
+            .Some(conn) => { conn.free(); assert false }
+            .None => {}
+        }
+
+        // A valid handshake succeeds cleanly after garbage datagrams, and stream reset / close propagate.
+        let outgoing = client.dial(QUIC_TEST_SERVER_ADDR, QUIC_TEST_SERVER_PORT, 10_000)?
+        defer outgoing.free()
+        let _ = outgoing.handshake()?
+        let (incoming, _) = quic_accept_connection(mut client, mut server)?
+        defer incoming.free()
+        let ready = false
+        for _ in 0..512 {
+            let _ = quic_carry(mut client, mut server)?
+            if outgoing.handshake()? == .Ready && incoming.handshake()? == .Ready {
+                ready = true
+                break
+            }
+        }
+        assert ready
+
+        // Open a stream, write a prefix, reset it, and verify close propagation.
+        let .Some(writer) = outgoing.open_stream() else { assert false; return }
+        defer writer.free()
+        let (_, wrote) = writer.write(std.bytes.of_str("partial"))?
+        assert wrote == 7
+        writer.reset(42u64)
+        let _ = quic_carry(mut client, mut server)?
+
+        let _ = outgoing.close(7u64, true)?
+        for _ in 0..16 {
+            let _ = quic_carry(mut client, mut server)?
+            if incoming.is_closed() { break }
+        }
+        assert incoming.is_closed()
+    }
+}

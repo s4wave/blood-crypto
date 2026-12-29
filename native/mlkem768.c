@@ -135,12 +135,12 @@ static void ntt_inverse(mlkem_poly *f) {
   }
 }
 
-static void ntt_mul(mlkem_poly *out, const mlkem_poly *a, const mlkem_poly *b) {
+static void ntt_mul_acc(mlkem_poly *acc, const mlkem_poly *a, const mlkem_poly *b) {
   for (size_t i = 0; i < MLKEM_N; i += 2) {
     uint16_t a0 = a->c[i], a1 = a->c[i + 1];
     uint16_t b0 = b->c[i], b1 = b->c[i + 1];
-    out->c[i] = field_add_mul(a0, b0, field_mul(a1, b1), mlkem_gammas[i >> 1]);
-    out->c[i + 1] = field_add_mul(a0, b1, a1, b0);
+    acc->c[i] = field_add(acc->c[i], field_add_mul(a0, b0, field_mul(a1, b1), mlkem_gammas[i >> 1]));
+    acc->c[i + 1] = field_add(acc->c[i + 1], field_add_mul(a0, b1, a1, b0));
   }
 }
 
@@ -151,7 +151,7 @@ static void sample_ntt(mlkem_poly *out, const uint8_t rho[32], uint8_t ii, uint8
   bc_keccak_absorb(&ctx, rho, 32);
   bc_keccak_absorb(&ctx, suffix, 2);
 
-  uint8_t buf[24];
+  uint8_t buf[BC_KECCAK_RATE_SHAKE128];
   size_t off = sizeof buf;
   size_t j = 0;
   while (j < MLKEM_N) {
@@ -268,14 +268,31 @@ static void poly_decode_decompress10(mlkem_poly *out, const uint8_t in[MLKEM_ENC
   }
 }
 
-struct mlkem768_ws {
+struct mlkem768_pub_ws {
+  mlkem_poly s[MLKEM_K];
+  mlkem_poly t_i;
+  mlkem_poly a_ij;
+  uint8_t rho[32];
+};
+
+struct mlkem768_enc_ws {
+  mlkem_poly t[MLKEM_K];
+  mlkem_poly r[MLKEM_K];
+  mlkem_poly e_i;
+  mlkem_poly a_ij;
+  mlkem_poly acc;
+  mlkem_poly v;
+  mlkem_poly mu;
+  uint8_t rho[32];
+  uint8_t h_ek[32];
+};
+
+struct mlkem768_dec_ws {
   mlkem_poly a[MLKEM_K * MLKEM_K];
   mlkem_poly t[MLKEM_K];
   mlkem_poly s[MLKEM_K];
   mlkem_poly e[MLKEM_K];
-  mlkem_poly r[MLKEM_K];
-  mlkem_poly u[MLKEM_K];
-  mlkem_poly tmp;
+  mlkem_poly ur[MLKEM_K];
   mlkem_poly acc;
   mlkem_poly v;
   mlkem_poly mu;
@@ -285,7 +302,7 @@ struct mlkem768_ws {
   uint8_t h_ek[32];
 };
 
-static void mlkem768_derive_key(struct mlkem768_ws *ws, const uint8_t d[32]) {
+static void mlkem768_derive_key(struct mlkem768_dec_ws *ws, const uint8_t d[32]) {
   uint8_t g_in[33];
   uint8_t g_out[64];
   memcpy(g_in, d, 32);
@@ -313,8 +330,7 @@ static void mlkem768_derive_key(struct mlkem768_ws *ws, const uint8_t d[32]) {
   for (size_t i = 0; i < MLKEM_K; i++) {
     ws->t[i] = ws->e[i];
     for (size_t j = 0; j < MLKEM_K; j++) {
-      ntt_mul(&ws->tmp, &ws->a[i * MLKEM_K + j], &ws->s[j]);
-      poly_add(&ws->t[i], &ws->t[i], &ws->tmp);
+      ntt_mul_acc(&ws->t[i], &ws->a[i * MLKEM_K + j], &ws->s[j]);
     }
     poly_encode12(ws->ek + i * MLKEM_ENC12, &ws->t[i]);
   }
@@ -325,12 +341,12 @@ static void mlkem768_derive_key(struct mlkem768_ws *ws, const uint8_t d[32]) {
   bc_volatile_zero(g_out, sizeof g_out);
 }
 
-static void mlkem768_pke_encrypt(struct mlkem768_ws *ws, const uint8_t m[32], const uint8_t rnd[32],
-                                 uint8_t ct[MLKEM_CT_SIZE]) {
+static void mlkem768_pke_encrypt_cached(struct mlkem768_dec_ws *ws, const uint8_t m[32], const uint8_t rnd[32],
+                                        uint8_t ct[MLKEM_CT_SIZE]) {
   uint8_t nonce = 0;
   for (size_t i = 0; i < MLKEM_K; i++) {
-    sample_poly_cbd2(&ws->r[i], rnd, nonce++);
-    ntt_forward(&ws->r[i]);
+    sample_poly_cbd2(&ws->ur[i], rnd, nonce++);
+    ntt_forward(&ws->ur[i]);
   }
   for (size_t i = 0; i < MLKEM_K; i++) {
     sample_poly_cbd2(&ws->e[i], rnd, nonce++);
@@ -340,19 +356,17 @@ static void mlkem768_pke_encrypt(struct mlkem768_ws *ws, const uint8_t m[32], co
   for (size_t i = 0; i < MLKEM_K; i++) {
     memset(&ws->acc, 0, sizeof ws->acc);
     for (size_t j = 0; j < MLKEM_K; j++) {
-      ntt_mul(&ws->tmp, &ws->a[j * MLKEM_K + i], &ws->r[j]);
-      poly_add(&ws->acc, &ws->acc, &ws->tmp);
+      ntt_mul_acc(&ws->acc, &ws->a[j * MLKEM_K + i], &ws->ur[j]);
     }
     ntt_inverse(&ws->acc);
-    poly_add(&ws->u[i], &ws->e[i], &ws->acc);
-    poly_compress_encode10(ct + i * MLKEM_ENC10, &ws->u[i]);
+    poly_add(&ws->acc, &ws->e[i], &ws->acc);
+    poly_compress_encode10(ct + i * MLKEM_ENC10, &ws->acc);
   }
 
   poly_decode_decompress1(&ws->mu, m);
   memset(&ws->acc, 0, sizeof ws->acc);
   for (size_t i = 0; i < MLKEM_K; i++) {
-    ntt_mul(&ws->tmp, &ws->t[i], &ws->r[i]);
-    poly_add(&ws->acc, &ws->acc, &ws->tmp);
+    ntt_mul_acc(&ws->acc, &ws->t[i], &ws->ur[i]);
   }
   ntt_inverse(&ws->acc);
   poly_add(&ws->v, &ws->v, &ws->acc);
@@ -362,11 +376,35 @@ static void mlkem768_pke_encrypt(struct mlkem768_ws *ws, const uint8_t m[32], co
 
 int bc_mlkem768_public(const uint8_t *seed, size_t seed_len, uint8_t *ek, size_t ek_len) {
   if (seed == NULL || ek == NULL || seed_len != MLKEM_SEED_SIZE || ek_len != MLKEM_EK_SIZE) return BC_ERR_INVALID;
-  struct mlkem768_ws *ws = (struct mlkem768_ws *)bc_pq_alloc(sizeof *ws, _Alignof(struct mlkem768_ws));
+  struct mlkem768_pub_ws *ws = (struct mlkem768_pub_ws *)bc_pq_alloc(sizeof *ws, _Alignof(struct mlkem768_pub_ws));
   if (ws == NULL) return BC_ERR_FAILED;
 
-  mlkem768_derive_key(ws, seed);
-  memcpy(ek, ws->ek, MLKEM_EK_SIZE);
+  uint8_t g_in[33];
+  uint8_t g_out[64];
+  memcpy(g_in, seed, 32);
+  g_in[32] = MLKEM_K;
+  bc_sha3_512_raw(g_in, sizeof g_in, g_out);
+  memcpy(ws->rho, g_out, 32);
+  const uint8_t *sigma = g_out + 32;
+
+  uint8_t nonce = 0;
+  for (size_t i = 0; i < MLKEM_K; i++) {
+    sample_poly_cbd2(&ws->s[i], sigma, nonce++);
+    ntt_forward(&ws->s[i]);
+  }
+  for (uint8_t i = 0; i < MLKEM_K; i++) {
+    sample_poly_cbd2(&ws->t_i, sigma, nonce++);
+    ntt_forward(&ws->t_i);
+    for (uint8_t j = 0; j < MLKEM_K; j++) {
+      sample_ntt(&ws->a_ij, ws->rho, j, i);
+      ntt_mul_acc(&ws->t_i, &ws->a_ij, &ws->s[j]);
+    }
+    poly_encode12(ek + i * MLKEM_ENC12, &ws->t_i);
+  }
+  memcpy(ek + MLKEM_K * MLKEM_ENC12, ws->rho, 32);
+
+  bc_volatile_zero(g_in, sizeof g_in);
+  bc_volatile_zero(g_out, sizeof g_out);
   bc_pq_free(ws, sizeof *ws);
   return BC_OK;
 }
@@ -377,7 +415,7 @@ int bc_mlkem768_encapsulate(const uint8_t *ek, size_t ek_len, const uint8_t *m, 
       ss_len != MLKEM_SS_SIZE || ct_len != MLKEM_CT_SIZE) {
     return BC_ERR_INVALID;
   }
-  struct mlkem768_ws *ws = (struct mlkem768_ws *)bc_pq_alloc(sizeof *ws, _Alignof(struct mlkem768_ws));
+  struct mlkem768_enc_ws *ws = (struct mlkem768_enc_ws *)bc_pq_alloc(sizeof *ws, _Alignof(struct mlkem768_enc_ws));
   if (ws == NULL) return BC_ERR_FAILED;
 
   for (size_t i = 0; i < MLKEM_K; i++) {
@@ -389,11 +427,6 @@ int bc_mlkem768_encapsulate(const uint8_t *ek, size_t ek_len, const uint8_t *m, 
     }
   }
   memcpy(ws->rho, ek + MLKEM_K * MLKEM_ENC12, 32);
-  for (uint8_t i = 0; i < MLKEM_K; i++) {
-    for (uint8_t j = 0; j < MLKEM_K; j++) {
-      sample_ntt(&ws->a[i * MLKEM_K + j], ws->rho, j, i);
-    }
-  }
   bc_sha3_256_raw(ek, MLKEM_EK_SIZE, ws->h_ek);
 
   uint8_t g_in[64];
@@ -402,7 +435,35 @@ int bc_mlkem768_encapsulate(const uint8_t *ek, size_t ek_len, const uint8_t *m, 
   memcpy(g_in + 32, ws->h_ek, 32);
   bc_sha3_512_raw(g_in, sizeof g_in, g_out);
   memcpy(ss, g_out, MLKEM_SS_SIZE);
-  mlkem768_pke_encrypt(ws, m, g_out + 32, ct);
+  const uint8_t *rnd = g_out + 32;
+
+  uint8_t nonce = 0;
+  for (size_t i = 0; i < MLKEM_K; i++) {
+    sample_poly_cbd2(&ws->r[i], rnd, nonce++);
+    ntt_forward(&ws->r[i]);
+  }
+  for (uint8_t i = 0; i < MLKEM_K; i++) {
+    sample_poly_cbd2(&ws->e_i, rnd, nonce++);
+    memset(&ws->acc, 0, sizeof ws->acc);
+    for (uint8_t j = 0; j < MLKEM_K; j++) {
+      sample_ntt(&ws->a_ij, ws->rho, i, j);
+      ntt_mul_acc(&ws->acc, &ws->a_ij, &ws->r[j]);
+    }
+    ntt_inverse(&ws->acc);
+    poly_add(&ws->acc, &ws->e_i, &ws->acc);
+    poly_compress_encode10(ct + i * MLKEM_ENC10, &ws->acc);
+  }
+
+  sample_poly_cbd2(&ws->v, rnd, nonce++);
+  poly_decode_decompress1(&ws->mu, m);
+  memset(&ws->acc, 0, sizeof ws->acc);
+  for (size_t i = 0; i < MLKEM_K; i++) {
+    ntt_mul_acc(&ws->acc, &ws->t[i], &ws->r[i]);
+  }
+  ntt_inverse(&ws->acc);
+  poly_add(&ws->v, &ws->v, &ws->acc);
+  poly_add(&ws->v, &ws->v, &ws->mu);
+  poly_compress_encode4(ct + MLKEM_K * MLKEM_ENC10, &ws->v);
 
   bc_volatile_zero(g_in, sizeof g_in);
   bc_volatile_zero(g_out, sizeof g_out);
@@ -416,22 +477,21 @@ int bc_mlkem768_decapsulate(const uint8_t *seed, size_t seed_len, const uint8_t 
       ss_len != MLKEM_SS_SIZE) {
     return BC_ERR_INVALID;
   }
-  struct mlkem768_ws *ws = (struct mlkem768_ws *)bc_pq_alloc(sizeof *ws, _Alignof(struct mlkem768_ws));
+  struct mlkem768_dec_ws *ws = (struct mlkem768_dec_ws *)bc_pq_alloc(sizeof *ws, _Alignof(struct mlkem768_dec_ws));
   if (ws == NULL) return BC_ERR_FAILED;
 
   mlkem768_derive_key(ws, seed);
 
   /* K-PKE.Decrypt (FIPS 203 Algorithm 15). */
   for (size_t i = 0; i < MLKEM_K; i++) {
-    poly_decode_decompress10(&ws->u[i], ct + i * MLKEM_ENC10);
-    ntt_forward(&ws->u[i]);
+    poly_decode_decompress10(&ws->ur[i], ct + i * MLKEM_ENC10);
+    ntt_forward(&ws->ur[i]);
   }
   poly_decode_decompress4(&ws->v, ct + MLKEM_K * MLKEM_ENC10);
 
   memset(&ws->acc, 0, sizeof ws->acc);
   for (size_t i = 0; i < MLKEM_K; i++) {
-    ntt_mul(&ws->tmp, &ws->s[i], &ws->u[i]);
-    poly_add(&ws->acc, &ws->acc, &ws->tmp);
+    ntt_mul_acc(&ws->acc, &ws->s[i], &ws->ur[i]);
   }
   ntt_inverse(&ws->acc);
   poly_sub(&ws->v, &ws->v, &ws->acc);
@@ -455,7 +515,7 @@ int bc_mlkem768_decapsulate(const uint8_t *seed, size_t seed_len, const uint8_t 
   bc_keccak_clear(&j_ctx);
 
   /* Re-encrypt and select K' or K_bar in constant time. */
-  mlkem768_pke_encrypt(ws, m, g_out + 32, ws->ct_check);
+  mlkem768_pke_encrypt_cached(ws, m, g_out + 32, ws->ct_check);
   uint8_t diff = 0;
   for (size_t i = 0; i < MLKEM_CT_SIZE; i++) diff |= (uint8_t)(ct[i] ^ ws->ct_check[i]);
   uint32_t neq = (uint32_t)diff;

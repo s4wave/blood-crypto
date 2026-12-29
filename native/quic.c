@@ -233,6 +233,7 @@ int bc_quic_drain(struct bc_quic *endpoint, uint8_t *address, size_t address_cap
 int bc_quic_tick(struct bc_quic *endpoint) {
   const struct bc_evp_api *o = bc_openssl_quic();
   if (o == NULL) return BC_ERR_UNAVAILABLE;
+  if (endpoint == NULL) return BC_ERR_INVALID;
   o->ERR_clear_error();
   int ok = o->SSL_handle_events(endpoint->listener) == 1;
   o->ERR_clear_error();
@@ -241,7 +242,7 @@ int bc_quic_tick(struct bc_quic *endpoint) {
 
 uint64_t bc_quic_timeout(struct bc_quic *endpoint) {
   const struct bc_evp_api *o = bc_openssl_quic();
-  if (o == NULL) return UINT64_MAX;
+  if (o == NULL || endpoint == NULL) return UINT64_MAX;
   struct timeval wait = {0, 0};
   int infinite = 0;
   if (o->SSL_get_event_timeout(endpoint->listener, &wait, &infinite) != 1 || infinite) return UINT64_MAX;
@@ -274,7 +275,7 @@ SSL *bc_quic_dial(struct bc_quic *endpoint, const uint8_t *address, size_t addre
 
 SSL *bc_quic_accept(struct bc_quic *endpoint) {
   const struct bc_evp_api *o = bc_openssl_quic();
-  if (o == NULL) return NULL;
+  if (o == NULL || endpoint == NULL) return NULL;
   o->ERR_clear_error();
   SSL *connection = o->SSL_accept_connection(endpoint->listener, FLAG_NO_BLOCK);
   if (connection != NULL && !prepare(o, connection)) {
@@ -303,13 +304,14 @@ static int outcome(const struct bc_evp_api *o, SSL *ssl, int result) {
 int bc_quic_handshake(SSL *connection) {
   const struct bc_evp_api *o = bc_openssl_quic();
   if (o == NULL) return BC_ERR_UNAVAILABLE;
+  if (connection == NULL) return BC_ERR_INVALID;
   o->ERR_clear_error();
   return outcome(o, connection, o->SSL_do_handshake(connection));
 }
 
 int bc_quic_closed(SSL *connection) {
   const struct bc_evp_api *o = bc_openssl_quic();
-  if (o == NULL) return 1;
+  if (o == NULL || connection == NULL) return 1;
   SSL_CONN_CLOSE_INFO info;
   int closed = o->SSL_get_conn_close_info(connection, &info, sizeof info) == 1;
   o->ERR_clear_error();
@@ -357,6 +359,7 @@ int bc_quic_certificate(SSL *connection, uint8_t *key, size_t key_cap, size_t *k
 int bc_quic_close(SSL *connection, uint64_t code, uint32_t force) {
   const struct bc_evp_api *o = bc_openssl_quic();
   if (o == NULL) return BC_ERR_UNAVAILABLE;
+  if (connection == NULL) return BC_ERR_INVALID;
   SSL_SHUTDOWN_EX_ARGS args = {code, ""};
   o->ERR_clear_error();
   int result =
@@ -373,13 +376,13 @@ static SSL *own_stream(const struct bc_evp_api *o, SSL *stream) {
 
 SSL *bc_quic_open_stream(SSL *connection) {
   const struct bc_evp_api *o = bc_openssl_quic();
-  if (o == NULL) return NULL;
+  if (o == NULL || connection == NULL) return NULL;
   return own_stream(o, o->SSL_new_stream(connection, STREAM_NO_BLOCK));
 }
 
 SSL *bc_quic_accept_stream(SSL *connection) {
   const struct bc_evp_api *o = bc_openssl_quic();
-  if (o == NULL) return NULL;
+  if (o == NULL || connection == NULL) return NULL;
   SSL *stream;
   while ((stream = o->SSL_accept_stream(connection, FLAG_NO_BLOCK)) != NULL &&
          o->SSL_get_stream_type(stream) != STREAM_TYPE_BIDI)
@@ -389,8 +392,9 @@ SSL *bc_quic_accept_stream(SSL *connection) {
 
 int bc_quic_write(SSL *stream, const uint8_t *data, size_t len, size_t *written) {
   const struct bc_evp_api *o = bc_openssl_quic();
-  *written = 0;
+  if (written != NULL) *written = 0;
   if (o == NULL) return BC_ERR_UNAVAILABLE;
+  if (stream == NULL || written == NULL || (len != 0 && data == NULL)) return BC_ERR_INVALID;
   if (len == 0) return BC_OK;
   o->ERR_clear_error();
   return outcome(o, stream, o->SSL_write_ex(stream, data, len, written));
@@ -398,8 +402,9 @@ int bc_quic_write(SSL *stream, const uint8_t *data, size_t len, size_t *written)
 
 int bc_quic_read(SSL *stream, uint8_t *out, size_t out_len, size_t *read) {
   const struct bc_evp_api *o = bc_openssl_quic();
-  *read = 0;
+  if (read != NULL) *read = 0;
   if (o == NULL) return BC_ERR_UNAVAILABLE;
+  if (stream == NULL || read == NULL || (out_len != 0 && out == NULL)) return BC_ERR_INVALID;
   o->ERR_clear_error();
   return outcome(o, stream, o->SSL_read_ex(stream, out, out_len, read));
 }
@@ -407,6 +412,7 @@ int bc_quic_read(SSL *stream, uint8_t *out, size_t out_len, size_t *read) {
 int bc_quic_finish(SSL *stream) {
   const struct bc_evp_api *o = bc_openssl_quic();
   if (o == NULL) return BC_ERR_UNAVAILABLE;
+  if (stream == NULL) return BC_ERR_INVALID;
   int ok = o->SSL_stream_conclude(stream, 0) == 1;
   o->ERR_clear_error();
   return ok ? BC_OK : BC_ERR_FAILED;
@@ -414,7 +420,7 @@ int bc_quic_finish(SSL *stream) {
 
 void bc_quic_reset(SSL *stream, uint64_t code) {
   const struct bc_evp_api *o = bc_openssl_quic();
-  if (o == NULL) return;
+  if (o == NULL || stream == NULL) return;
   SSL_STREAM_RESET_ARGS args = {code};
   int ok = o->SSL_stream_reset(stream, &args, sizeof args);
   (void)ok;

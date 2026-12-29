@@ -130,6 +130,10 @@ static void ntt_mul(mldsa_poly *out, const mldsa_poly *a, const mldsa_poly *b) {
   for (size_t i = 0; i < MLDSA_N; i++) out->c[i] = field_mont_mul(a->c[i], b->c[i]);
 }
 
+static void ntt_mul_acc(mldsa_poly *acc, const mldsa_poly *a, const mldsa_poly *b) {
+  for (size_t i = 0; i < MLDSA_N; i++) acc->c[i] = field_add(acc->c[i], field_mont_mul(a->c[i], b->c[i]));
+}
+
 static void ntt_forward(mldsa_poly *f) {
   size_t m = 0;
   for (size_t len = 128; len >= 1; len >>= 1) {
@@ -211,22 +215,31 @@ static void sample_bounded_eta4(mldsa_poly *out, const uint8_t rho_prime[64], ui
 
 static void sample_in_ball(mldsa_poly *out, const uint8_t ch[MLDSA_CH_SIZE]) {
   struct bc_keccak_ctx ctx;
-  uint8_t signs[8];
+  uint8_t buf[BC_KECCAK_RATE_SHAKE256];
   bc_keccak_init(&ctx, BC_KECCAK_RATE_SHAKE256, BC_KECCAK_DOMAIN_SHAKE);
   bc_keccak_absorb(&ctx, ch, MLDSA_CH_SIZE);
-  bc_keccak_squeeze(&ctx, signs, sizeof signs);
+  bc_keccak_squeeze(&ctx, buf, sizeof buf);
+
+  uint8_t signs[8];
+  memcpy(signs, buf, sizeof signs);
+  size_t off = sizeof signs;
 
   memset(out, 0, sizeof *out);
   for (unsigned i = MLDSA_N - MLDSA_TAU; i < MLDSA_N; i++) {
     uint8_t j = 0;
     do {
-      bc_keccak_squeeze(&ctx, &j, 1);
+      if (off >= sizeof buf) {
+        bc_keccak_squeeze(&ctx, buf, sizeof buf);
+        off = 0;
+      }
+      j = buf[off++];
     } while ((unsigned)j > i);
     out->c[i] = out->c[j];
     unsigned bit_idx = i + MLDSA_TAU - MLDSA_N;
     uint8_t bit = (uint8_t)((signs[bit_idx >> 3] >> (bit_idx & 7u)) & 1u);
     out->c[j] = bit == 0 ? MLDSA_ONE : MLDSA_MINUS_ONE;
   }
+  bc_volatile_zero(buf, sizeof buf);
   bc_keccak_clear(&ctx);
 }
 
@@ -373,6 +386,15 @@ static int low_bits_exceed_bound(const mldsa_poly *w, uint32_t bound) {
   return (int)(bad & 1u);
 }
 
+struct mldsa65_pub_ws {
+  mldsa_poly s1[MLDSA_L];
+  mldsa_poly a_ij;
+  mldsa_poly acc;
+  uint16_t t1[MLDSA_K][MLDSA_N];
+  uint8_t rho[32];
+  uint8_t rho_prime[64];
+};
+
 struct mldsa65_ws {
   mldsa_poly a[MLDSA_K * MLDSA_L];
   mldsa_poly s1[MLDSA_L];
@@ -426,8 +448,7 @@ static void mldsa65_expand_key(struct mldsa65_ws *ws, const uint8_t seed[MLDSA_S
   for (size_t i = 0; i < MLDSA_K; i++) {
     ws->acc = ws->s2[i];
     for (size_t j = 0; j < MLDSA_L; j++) {
-      ntt_mul(&ws->tmp, &ws->a[i * MLDSA_L + j], &ws->s1[j]);
-      poly_add(&ws->acc, &ws->acc, &ws->tmp);
+      ntt_mul_acc(&ws->acc, &ws->a[i * MLDSA_L + j], &ws->s1[j]);
     }
     ntt_inverse(&ws->acc);
     for (size_t j = 0; j < MLDSA_N; j++) {
@@ -442,11 +463,37 @@ static void mldsa65_expand_key(struct mldsa65_ws *ws, const uint8_t seed[MLDSA_S
 
 int bc_mldsa65_public(const uint8_t *seed, size_t seed_len, uint8_t *pk, size_t pk_len) {
   if (seed == NULL || pk == NULL || seed_len != MLDSA_SEED_SIZE || pk_len != MLDSA_PK_SIZE) return BC_ERR_INVALID;
-  struct mldsa65_ws *ws = (struct mldsa65_ws *)bc_pq_alloc(sizeof *ws, _Alignof(struct mldsa65_ws));
+  struct mldsa65_pub_ws *ws = (struct mldsa65_pub_ws *)bc_pq_alloc(sizeof *ws, _Alignof(struct mldsa65_pub_ws));
   if (ws == NULL) return BC_ERR_FAILED;
 
-  mldsa65_expand_key(ws, seed);
-  memcpy(pk, ws->pk, MLDSA_PK_SIZE);
+  struct bc_keccak_ctx xi;
+  uint8_t dims[2] = {MLDSA_K, MLDSA_L};
+  bc_keccak_init(&xi, BC_KECCAK_RATE_SHAKE256, BC_KECCAK_DOMAIN_SHAKE);
+  bc_keccak_absorb(&xi, seed, MLDSA_SEED_SIZE);
+  bc_keccak_absorb(&xi, dims, 2);
+  bc_keccak_squeeze(&xi, ws->rho, 32);
+  bc_keccak_squeeze(&xi, ws->rho_prime, 64);
+  bc_keccak_clear(&xi);
+
+  for (uint8_t r = 0; r < MLDSA_L; r++) {
+    sample_bounded_eta4(&ws->s1[r], ws->rho_prime, r);
+    ntt_forward(&ws->s1[r]);
+  }
+  for (uint8_t i = 0; i < MLDSA_K; i++) {
+    sample_bounded_eta4(&ws->acc, ws->rho_prime, (uint8_t)(MLDSA_L + i));
+    ntt_forward(&ws->acc);
+    for (uint8_t j = 0; j < MLDSA_L; j++) {
+      sample_ntt(&ws->a_ij, ws->rho, j, i);
+      ntt_mul_acc(&ws->acc, &ws->a_ij, &ws->s1[j]);
+    }
+    ntt_inverse(&ws->acc);
+    for (size_t j = 0; j < MLDSA_N; j++) {
+      uint32_t unused_t0 = 0;
+      power2_round(ws->acc.c[j], &ws->t1[i][j], &unused_t0);
+    }
+  }
+
+  pk_encode(pk, ws->rho, ws->t1);
   bc_pq_free(ws, sizeof *ws);
   return BC_OK;
 }
@@ -507,8 +554,7 @@ int bc_mldsa65_sign(const uint8_t *seed, size_t seed_len, const uint8_t *msg, si
     for (size_t i = 0; i < MLDSA_K; i++) {
       memset(&ws->acc, 0, sizeof ws->acc);
       for (size_t j = 0; j < MLDSA_L; j++) {
-        ntt_mul(&ws->tmp, &ws->a[i * MLDSA_L + j], &ws->y_hat[j]);
-        poly_add(&ws->acc, &ws->acc, &ws->tmp);
+        ntt_mul_acc(&ws->acc, &ws->a[i * MLDSA_L + j], &ws->y_hat[j]);
       }
       ntt_inverse(&ws->acc);
       ws->w[i] = ws->acc;
@@ -581,7 +627,6 @@ int bc_mldsa65_sign(const uint8_t *seed, size_t seed_len, const uint8_t *msg, si
 
 struct mldsa65_verify_ws {
   mldsa_poly z[MLDSA_L];
-  mldsa_poly z_hat[MLDSA_L];
   mldsa_poly c_hat;
   mldsa_poly a_ij;
   mldsa_poly t1_hat;
@@ -615,8 +660,7 @@ int bc_mldsa65_verify(const uint8_t *pk, size_t pk_len, const uint8_t *msg, size
       bc_pq_free(ws, sizeof *ws);
       return BC_ERR_REFUSED;
     }
-    ws->z_hat[i] = ws->z[i];
-    ntt_forward(&ws->z_hat[i]);
+    ntt_forward(&ws->z[i]);
   }
 
   /* Strict FIPS 204 HintBitUnpack. */
@@ -659,8 +703,7 @@ int bc_mldsa65_verify(const uint8_t *pk, size_t pk_len, const uint8_t *msg, size
     memset(&ws->acc, 0, sizeof ws->acc);
     for (uint8_t j = 0; j < MLDSA_L; j++) {
       sample_ntt(&ws->a_ij, ws->rho, j, i);
-      ntt_mul(&ws->tmp, &ws->a_ij, &ws->z_hat[j]);
-      poly_add(&ws->acc, &ws->acc, &ws->tmp);
+      ntt_mul_acc(&ws->acc, &ws->a_ij, &ws->z[j]);
     }
     for (size_t j = 0; j < MLDSA_N; j++) {
       ws->t1_hat.c[j] = field_to_mont_unchecked((uint32_t)ws->t1[i][j] << 13);

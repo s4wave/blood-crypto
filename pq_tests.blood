@@ -7,13 +7,48 @@ priv fn seq_bytes(length: u64, start: u8) -> Vec<u8> {
     out
 }
 
-test "SHA3-256 and SHAKE256 FIPS 202 vectors" {
+/// keccak_pattern returns length deterministic bytes for FIPS 202 rate-boundary tests.
+priv fn keccak_pattern(length: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(length)
+    for i in 0..length { out.push(((i * 37 + 13) % 256).to_u8()) }
+    out
+}
+
+/// pack_mldsa_z_pair overwrites the first two 20-bit z coefficients (w0, w1) in a 640-byte z slice.
+priv fn pack_mldsa_z_pair(mut dst: [u8], w0: u32, w1: u32) {
+    dst[0] = (w0 & 0xffu32).to_u8()
+    dst[1] = ((w0 >> 8) & 0xffu32).to_u8()
+    dst[2] = (((w0 >> 16) & 0x0fu32) | ((w1 & 0x0fu32) << 4)).to_u8()
+    dst[3] = ((w1 >> 4) & 0xffu32).to_u8()
+    dst[4] = ((w1 >> 12) & 0xffu32).to_u8()
+}
+
+test "SHA3-256 and SHAKE256 FIPS 202 vectors and rate boundaries" {
     provide { Native } {
         assert to_hex(sha3_256([])?) == "a7ffc6f8bf1ed76651c14756a061d662f580ff4de43b49fa82d80a4b80f8434a"
         assert to_hex(sha3_256(std.bytes.of_str("abc"))?) == "3a985da74fe225b2045c172d6bd390bd855f086e3e9d525b46bfe24511431532"
         assert to_hex(shake256(std.bytes.of_str("abc"), 64)?) ==
             "483366601360a8771c6863080cc4114d8db44530f8f1e1ee4f94ea37e78b5739d5a15bef186a5386c75744c0527e1faa9f8726e462a12a4feb06bd8801e751e4"
         assert shake256([], 0)?.len() == 0
+
+        // Rate-boundary absorb (135, 136, 137, 272 bytes) and multi-block squeeze (> 136 bytes).
+        assert to_hex(sha3_256(keccak_pattern(135))?) == "8cc8c782a36eff74432c3123dcac66f19ec1c2cae7c2a34263b2cf0fdffbc67b"
+        assert to_hex(sha3_256(keccak_pattern(136))?) == "b12a2fd9b54e26a8a13a4cad4c75bd1adfe1a8453a5e055dc8209c1301213625"
+        assert to_hex(sha3_256(keccak_pattern(137))?) == "f13b11b1968f111db207f95303a546a59eb633c13d564bd8eeab6ffe978d0d2f"
+        assert to_hex(sha3_256(keccak_pattern(272))?) == "00ecc70d470f27f6a0452652636ab998c4431108bded8c246cbcaa1cae4f1724"
+
+        let x135 = shake256(keccak_pattern(135), 200)?
+        assert to_hex(x135[..32]) == "9c0018924fd5aed769fdbf322c2263cde7b3ab27e1ed28bb78ab185e07864ce7"
+        assert to_hex(x135[136..168]) == "16a57cd1e0b9087e797a26833e4881d2b7419094241e8ca3729ea27ea69c4071"
+        let x136 = shake256(keccak_pattern(136), 200)?
+        assert to_hex(x136[..32]) == "442063e76672972238ba4c624d101ea95128bb3634cd5ed58bc8d8ede6d2ab43"
+        assert to_hex(x136[136..168]) == "cf23eb03ce3f6fe6b55ad79652a8d3613e43848b36280d0c667eb3c987db261c"
+        let x137 = shake256(keccak_pattern(137), 200)?
+        assert to_hex(x137[..32]) == "aa664859d5285f0c4e5be1c0167a597a45aebbdb0c5cb1be2a3de281bdaac77e"
+        assert to_hex(x137[136..168]) == "ba476626df50cf5d88d48371fcb2e8796942cfc51cf1c9cd506d970207c0ceec"
+        let x272 = shake256(keccak_pattern(272), 200)?
+        assert to_hex(x272[..32]) == "5bf92ca51b404dca0a917473e5865005431996c72edebbdc14b4a0b49f12d404"
+        assert to_hex(x272[136..168]) == "d7bfb027795cf2eec1e13b45079c4d6ba4b33588a02a4ddde6ec0eadd8f88305"
     }
 }
 
@@ -165,5 +200,229 @@ test "X-Wing Go interop KAT, random round-trip, and low-order rejections" {
         assert (try xwing_public(Vec.filled(16, 0u8))) is .Err(.InvalidInput)
         assert (try xwing_encapsulate_deterministic(pk, Vec.filled(32, 0u8))) is .Err(.InvalidInput)
         assert (try xwing_decapsulate(seed, Vec.filled(10, 0u8))) is .Err(.InvalidInput)
+    }
+}
+
+test "ML-KEM-768 FIPS 203 adversarial modulus, edge seeds, and implicit rejection formula" {
+    provide { Native } {
+        // Extreme seeds (all-zero and all-0xff) match Go crypto/mlkem bit for bit and round-trip.
+        let zero_seed = Vec.filled(MLKEM768_SEED_LENGTH, 0x00u8)
+        let ff_seed = Vec.filled(MLKEM768_SEED_LENGTH, 0xffu8)
+        let zero_ek = mlkem768_public(zero_seed)?
+        let ff_ek = mlkem768_public(ff_seed)?
+        assert to_hex(sha256(zero_ek)?) == "f95c185fe5b2335d2fc938dd889c6425944acd74376b6952bf1130f720f6ba99"
+        assert to_hex(sha256(ff_ek)?) == "b212c1e61145cc7f4fb3ff1e6adf823f66a69e0fca3cd7d571ab259a96348509"
+
+        let zero_m = Vec.filled(MLKEM768_ENCAPSULATION_SEED_LENGTH, 0x00u8)
+        let ff_m = Vec.filled(MLKEM768_ENCAPSULATION_SEED_LENGTH, 0xffu8)
+        let e0 = mlkem768_encapsulate_deterministic(zero_ek, zero_m)?
+        assert mlkem768_decapsulate(zero_seed, e0.ciphertext)? == e0.shared_secret
+        let eff = mlkem768_encapsulate_deterministic(ff_ek, ff_m)?
+        assert mlkem768_decapsulate(ff_seed, eff.ciphertext)? == eff.shared_secret
+
+        // Reject unreduced 12-bit coefficients (3329 and 4095) in c0 and c1 across all 3 polynomials.
+        for offset in [0u64, 576u64, 1149u64] {
+            let bad_c0 = zero_ek.clone()
+            bad_c0[offset] = 0x01u8
+            bad_c0[offset + 1] = 0x0du8
+            bad_c0[offset + 2] = 0x00u8
+            assert (try mlkem768_encapsulate_deterministic(bad_c0, zero_m)) is .Err(.InvalidInput)
+
+            let bad_c1 = zero_ek.clone()
+            bad_c1[offset] = 0x00u8
+            bad_c1[offset + 1] = 0x10u8
+            bad_c1[offset + 2] = 0xd0u8
+            assert (try mlkem768_encapsulate_deterministic(bad_c1, zero_m)) is .Err(.InvalidInput)
+
+            let bad_max = zero_ek.clone()
+            bad_max[offset] = 0xffu8
+            bad_max[offset + 1] = 0xffu8
+            bad_max[offset + 2] = 0xffu8
+            assert (try mlkem768_encapsulate_deterministic(bad_max, zero_m)) is .Err(.InvalidInput)
+
+            // Maximum valid coefficient c0 = 3328 (0x0d00) and c1 = 3328 must be accepted.
+            let max_valid = zero_ek.clone()
+            max_valid[offset] = 0x00u8
+            max_valid[offset + 1] = 0x0du8
+            max_valid[offset + 2] = 0xd0u8
+            let valid_enc = mlkem768_encapsulate_deterministic(max_valid, zero_m)?
+            assert valid_enc.ciphertext.len() == MLKEM768_CIPHERTEXT_LENGTH
+        }
+
+        // Implicit rejection at u and v ciphertext boundaries must equal SHAKE256(z || bad_ct, 32).
+        let seed = seq_bytes(MLKEM768_SEED_LENGTH, 0x00u8)
+        let ek = mlkem768_public(seed)?
+        let encap = mlkem768_encapsulate_deterministic(ek, seq_bytes(32, 0x40u8))?
+        for pos in [0u64, 480u64, 959u64, 960u64, 1087u64] {
+            let bad_ct = encap.ciphertext.clone()
+            bad_ct[pos] = bad_ct[pos] ^ 0x80u8
+            let rej = mlkem768_decapsulate(seed, bad_ct)?
+            assert rej != encap.shared_secret
+            let j_in: Vec<u8> = Vec.with_capacity(32 + MLKEM768_CIPHERTEXT_LENGTH)
+            j_in.append_copy(seed[32..].to_vec())
+            j_in.append_copy(bad_ct)
+            assert rej == shake256(j_in, MLKEM768_SHARED_SECRET_LENGTH)?
+        }
+
+        // Exact length boundaries around every ML-KEM-768 input size.
+        assert (try mlkem768_public([])) is .Err(.InvalidInput)
+        assert (try mlkem768_public(Vec.filled(63, 0u8))) is .Err(.InvalidInput)
+        assert (try mlkem768_public(Vec.filled(65, 0u8))) is .Err(.InvalidInput)
+        assert (try mlkem768_encapsulate_deterministic(Vec.filled(1183, 0u8), zero_m)) is .Err(.InvalidInput)
+        assert (try mlkem768_encapsulate_deterministic(Vec.filled(1185, 0u8), zero_m)) is .Err(.InvalidInput)
+        assert (try mlkem768_encapsulate_deterministic(ek, Vec.filled(31, 0u8))) is .Err(.InvalidInput)
+        assert (try mlkem768_encapsulate_deterministic(ek, Vec.filled(33, 0u8))) is .Err(.InvalidInput)
+        assert (try mlkem768_decapsulate(Vec.filled(63, 0u8), encap.ciphertext)) is .Err(.InvalidInput)
+        assert (try mlkem768_decapsulate(seed, Vec.filled(1087, 0u8))) is .Err(.InvalidInput)
+        assert (try mlkem768_decapsulate(seed, Vec.filled(1089, 0u8))) is .Err(.InvalidInput)
+    }
+}
+
+test "ML-DSA-65 FIPS 204 OpenSSL 3.6 KATs, z-norm bounds, and strict HintBitUnpack rejections" {
+    provide { Native } {
+        // Cross-verified against OpenSSL 3.6.5 EVP ML-DSA-65 for all-zero, all-0xff, and max-context cases.
+        let msg = std.bytes.of_str("fips204-adversarial-kat")
+        let zero_seed = Vec.filled(MLDSA65_SEED_LENGTH, 0x00u8)
+        let zero_pk = mldsa65_public(zero_seed)?
+        let zero_sig = mldsa65_sign_deterministic(zero_seed, msg)?
+        assert to_hex(sha256(zero_pk)?) == "085ba380ff386dd52e42349c6eb88489d6058ea541a4e3fb0dce9a3fd1f7a911"
+        assert to_hex(sha256(zero_sig)?) == "839e6afc4149504015204b28b39bf5a9f956fafda589121ec5077a4b8890bcdb"
+        mldsa65_verify(zero_pk, msg, zero_sig)?
+
+        let ff_seed = Vec.filled(MLDSA65_SEED_LENGTH, 0xffu8)
+        let ff_pk = mldsa65_public(ff_seed)?
+        let ff_sig = mldsa65_sign_deterministic(ff_seed, msg)?
+        assert to_hex(sha256(ff_pk)?) == "accc50ec0bce614855e62e04741f54367add7a6ec074db7369f7484e6067e224"
+        assert to_hex(sha256(ff_sig)?) == "c24e84d64cdfd81ce93d3bf18f23a38f5fdb544c065708308f755e509587b70a"
+        mldsa65_verify(ff_pk, msg, ff_sig)?
+
+        // Maximum 255-byte FIPS 204 context must match OpenSSL 3.6.5 and refuse any context mutation.
+        let seed = seq_bytes(MLDSA65_SEED_LENGTH, 0x10u8)
+        let pk = mldsa65_public(seed)?
+        let max_ctx: Vec<u8> = Vec.with_capacity(MLDSA65_MAX_CONTEXT_LENGTH)
+        for i in 0..MLDSA65_MAX_CONTEXT_LENGTH { max_ctx.push((i.to_u8()) ^ 0x5au8) }
+        let ctx_sig = mldsa65_sign_deterministic_with_context(seed, msg, max_ctx)?
+        assert to_hex(sha256(ctx_sig)?) == "c5db7380965d6b4a84314410fd5d269ee6737b32f6a517461513da985d37c48a"
+        mldsa65_verify_with_context(pk, msg, max_ctx, ctx_sig)?
+        assert (try mldsa65_verify_with_context(pk, msg, max_ctx[..254], ctx_sig)) is .Err(.Refused)
+        let bad_ctx = max_ctx.clone()
+        bad_ctx[254] = bad_ctx[254] ^ 1u8
+        assert (try mldsa65_verify_with_context(pk, msg, bad_ctx, ctx_sig)) is .Err(.Refused)
+        assert (try mldsa65_verify_with_context(pk, msg, Vec.filled(256, 0u8), ctx_sig)) is .Err(.InvalidInput)
+
+        // Exact ||z||_inf >= gamma1 - beta (524092) boundary values must be refused in first and last z poly.
+        for poly_offset in [48u64, 48u64 + 4u64 * 640u64] {
+            for bad_w in [0u32, 196u32, 1048380u32, 1048575u32] {
+                let bad_z = zero_sig.clone()
+                pack_mldsa_z_pair(mut bad_z[poly_offset..poly_offset + 5], bad_w, 524288u32)
+                assert (try mldsa65_verify(zero_pk, msg, bad_z)) is .Err(.Refused)
+            }
+        }
+
+        // Strict FIPS 204 HintBitUnpack canonicality rejections.
+        let hint_off: u64 = 48 + 5 * 640
+        // 1. Limit > omega (55).
+        let over_omega = zero_sig.clone()
+        over_omega[hint_off + 55 + 5] = 56u8
+        assert (try mldsa65_verify(zero_pk, msg, over_omega)) is .Err(.Refused)
+
+        // 2. Non-monotonic polynomial limits (limit[1] < limit[0]).
+        let non_mono = zero_sig.clone()
+        non_mono[hint_off + 55 + 0] = 2u8
+        non_mono[hint_off + 55 + 1] = 1u8
+        non_mono[hint_off + 0] = 3u8
+        non_mono[hint_off + 1] = 7u8
+        assert (try mldsa65_verify(zero_pk, msg, non_mono)) is .Err(.Refused)
+
+        // 3. Duplicate hint index within one polynomial (p[0] == p[1]).
+        let dup_hint = zero_sig.clone()
+        for k in 0..6 { dup_hint[hint_off + 55 + k] = 2u8 }
+        for j in 0..55 { dup_hint[hint_off + j] = 0u8 }
+        dup_hint[hint_off + 0] = 10u8
+        dup_hint[hint_off + 1] = 10u8
+        assert (try mldsa65_verify(zero_pk, msg, dup_hint)) is .Err(.Refused)
+
+        // 4. Decreasing (out-of-order) hint indices within one polynomial (p[0] > p[1]).
+        let rev_hint = dup_hint.clone()
+        rev_hint[hint_off + 0] = 20u8
+        rev_hint[hint_off + 1] = 10u8
+        assert (try mldsa65_verify(zero_pk, msg, rev_hint)) is .Err(.Refused)
+
+        // 5. Non-zero trailing padding byte after final limit.
+        let pad_hint = zero_sig.clone()
+        let final_limit = pad_hint[hint_off + 55 + 5].to_u64()
+        assert final_limit < 55
+        pad_hint[hint_off + final_limit] = 1u8
+        assert (try mldsa65_verify(zero_pk, msg, pad_hint)) is .Err(.Refused)
+        let pad_end = zero_sig.clone()
+        pad_end[hint_off + 54] = 0xffu8
+        assert (try mldsa65_verify(zero_pk, msg, pad_end)) is .Err(.Refused)
+
+        // Wrong public key, tampered challenge tail, and off-by-one length boundaries.
+        assert (try mldsa65_verify(ff_pk, msg, zero_sig)) is .Err(.Refused)
+        let bad_ch_tail = zero_sig.clone()
+        bad_ch_tail[47] = bad_ch_tail[47] ^ 1u8
+        assert (try mldsa65_verify(zero_pk, msg, bad_ch_tail)) is .Err(.Refused)
+        assert (try mldsa65_public(Vec.filled(31, 0u8))) is .Err(.InvalidInput)
+        assert (try mldsa65_public(Vec.filled(33, 0u8))) is .Err(.InvalidInput)
+        assert (try mldsa65_verify(Vec.filled(1951, 0u8), msg, zero_sig)) is .Err(.InvalidInput)
+        assert (try mldsa65_verify(Vec.filled(1953, 0u8), msg, zero_sig)) is .Err(.InvalidInput)
+        assert (try mldsa65_verify(zero_pk, msg, Vec.filled(3308, 0u8))) is .Err(.InvalidInput)
+        assert (try mldsa65_verify(zero_pk, msg, Vec.filled(3310, 0u8))) is .Err(.InvalidInput)
+    }
+}
+
+test "X-Wing IETF vector, combiner transcript binding, and all low-order X25519 points" {
+    provide { Native } {
+        // Draft-connolly-cfrg-xwing-kem seed verified against Go crypto/mlkem + X25519 + SHAKE256.
+        let ietf_seed = std.enc.hex_decode_vec("7f9c2ba4e88f827d616045507605853ed73b8093f6efbc88eb1a6eacfa66ef26")?
+        let ietf_pk = xwing_public(ietf_seed)?
+        assert to_hex(sha256(ietf_pk)?) == "2e816deebcd76c5c80d0cd2d174478871658e8e2ff42bc9d4a6e486372e856bb"
+        assert to_hex(ietf_pk[1184..]) == "859edb06eff389b27dce59844570216223593d4ba32d9abac8cd049040ef6534"
+
+        let eseed = seq_bytes(XWING_ENCAPSULATION_SEED_LENGTH, 0x33u8)
+        let encap = xwing_encapsulate_deterministic(ietf_pk, eseed)?
+        assert xwing_decapsulate(ietf_seed, encap.ciphertext)? == encap.shared_secret
+
+        // Flipping bit 255 of ct_x is ignored by X25519 (RFC 7748) but must change the X-Wing combiner digest.
+        let ct_high_bit = encap.ciphertext.clone()
+        ct_high_bit[XWING_CIPHERTEXT_LENGTH - 1] = ct_high_bit[XWING_CIPHERTEXT_LENGTH - 1] ^ 0x80u8
+        assert xwing_decapsulate(ietf_seed, ct_high_bit)? != encap.shared_secret
+
+        // All Wycheproof low-order Curve25519 points (including high-bit-set encodings) must be refused.
+        let low_order_hex = [
+            "0000000000000000000000000000000000000000000000000000000000000000",
+            "0100000000000000000000000000000000000000000000000000000000000000",
+            "e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b800",
+            "5f9c95bca3508c24b1d0b1559c83ef5b04445cc4581c8e86d8224eddd09f1157",
+            "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+            "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+            "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+            "0000000000000000000000000000000000000000000000000000000000000080",
+            "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+        ]
+        for pt_hex in low_order_hex {
+            let pt = std.enc.hex_decode_vec(pt_hex)?
+            let bad_pk = ietf_pk.clone()
+            for i in 0..32 { bad_pk[1184 + i] = pt[i] }
+            assert (try xwing_encapsulate_deterministic(bad_pk, eseed)) is .Err(.Refused)
+
+            let bad_ct = encap.ciphertext.clone()
+            for i in 0..32 { bad_ct[1088 + i] = pt[i] }
+            assert (try xwing_decapsulate(ietf_seed, bad_ct)) is .Err(.Refused)
+        }
+
+        // Unreduced ML-KEM-768 coefficient at tail of ek_m and off-by-one lengths must fail with InvalidInput.
+        let bad_tail_pk = ietf_pk.clone()
+        bad_tail_pk[1149] = 0x01u8
+        bad_tail_pk[1150] = 0x0du8
+        bad_tail_pk[1151] = 0x00u8
+        assert (try xwing_encapsulate_deterministic(bad_tail_pk, eseed)) is .Err(.InvalidInput)
+        assert (try xwing_public(Vec.filled(31, 0u8))) is .Err(.InvalidInput)
+        assert (try xwing_public(Vec.filled(33, 0u8))) is .Err(.InvalidInput)
+        assert (try xwing_encapsulate_deterministic(Vec.filled(1215, 0u8), eseed)) is .Err(.InvalidInput)
+        assert (try xwing_encapsulate_deterministic(ietf_pk, Vec.filled(63, 0u8))) is .Err(.InvalidInput)
+        assert (try xwing_decapsulate(ietf_seed, Vec.filled(1119, 0u8))) is .Err(.InvalidInput)
+        assert (try xwing_decapsulate(ietf_seed, Vec.filled(1121, 0u8))) is .Err(.InvalidInput)
     }
 }

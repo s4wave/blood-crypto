@@ -7,6 +7,8 @@ priv const MAX_DATAGRAM_LENGTH: u64 = 65536
 pub linear struct QuicEndpoint {
     /// handle is the native QUIC endpoint pointer.
     priv handle: std.ffi.MutPtr<u8>
+    /// drain_buf is a reusable scratch buffer that avoids a 64 KiB allocation on each drain call.
+    priv drain_buf: Vec<u8>
 }
 
 /// new creates a QuicEndpoint with the given MTU and optional address validation.
@@ -14,7 +16,7 @@ pub fn QuicEndpoint.new(identity: QuicIdentity, mtu: u32, validate: bool) -> Qui
     if !has_quic() { fail .Unavailable }
     let flag: u32 = if validate { 1 } else { 0 }
     let .Some(handle) = Native.quic_new(identity.handle, mtu, flag) else { fail .Failed }
-    QuicEndpoint { handle }
+    QuicEndpoint { handle, drain_buf: Vec.filled(MAX_DATAGRAM_LENGTH, 0u8) }
 }
 
 /// feed delivers a received UDP datagram into the QUIC endpoint.
@@ -24,21 +26,20 @@ pub fn QuicEndpoint.feed(mut endpoint: QuicEndpoint, address: [u8], port: u32, d
 
 /// drain pops the next outgoing UDP datagram, or None when none is queued.
 pub fn QuicEndpoint.drain(mut endpoint: QuicEndpoint) -> Option<QuicDatagram> needs { Native } fails { CryptoError } {
-    // Prepare scratch buffers for peer address and payload.
-    let address: Vec<u8> = Vec.filled(16, 0u8)
+    // Prepare stack metadata and reuse the endpoint scratch buffer to avoid per-call allocations.
+    let address: [u8; 16] = [0u8; 16]
     let address_len = std.ffi.CSize.from_u64(0)
     let port: u32 = 0
-    let out: Vec<u8> = Vec.filled(MAX_DATAGRAM_LENGTH, 0u8)
     let out_len = std.ffi.CSize.from_u64(0)
 
-    // Drain one datagram if available.
-    let status = Native.quic_drain(endpoint.handle, mut address[..], mut address_len, mut port, mut out[..], mut out_len)
+    // Drain one datagram if available and copy only the exact received bytes.
+    let status = Native.quic_drain(endpoint.handle, mut address[..], mut address_len, mut port, mut endpoint.drain_buf[..], mut out_len)
     if status == WANT_INPUT { return .None }
     check(status)?
     .Some(QuicDatagram {
         address: address[..address_len.to_u64()].to_vec(),
         port,
-        data: out[..out_len.to_u64()].to_vec(),
+        data: endpoint.drain_buf[..out_len.to_u64()].to_vec(),
     })
 }
 
@@ -64,6 +65,7 @@ pub fn QuicEndpoint.accept(mut endpoint: QuicEndpoint) -> Option<QuicConnection>
 
 /// free releases the QuicEndpoint.
 pub fn QuicEndpoint.free(move endpoint: QuicEndpoint) needs { Native } {
-    let QuicEndpoint { handle } = move endpoint
+    let QuicEndpoint { handle, drain_buf } = move endpoint
+    let _ = move drain_buf
     Native.quic_free(handle)
 }

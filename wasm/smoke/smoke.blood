@@ -260,7 +260,13 @@ priv fn check_pq() -> i32 needs { blood_crypto.Native } fails { blood_crypto.Cry
     bad_sig[0] = bad_sig[0] ^ 1u8
     if !((try blood_crypto.mldsa65_verify(dsa_pk, msg, bad_sig)) is .Err(.Refused)) { return 905 }
 
-    // Verify X-Wing Go KAT keygen, deterministic encapsulation, decapsulation, and random round-trip.
+    // Reject malformed ML-DSA-65 hint counts and mismatched FIPS 204 contexts.
+    let bad_hint = det_sig.clone()
+    bad_hint[blood_crypto.MLDSA65_SIGNATURE_LENGTH - 1] = 56u8
+    if !((try blood_crypto.mldsa65_verify(dsa_pk, msg, bad_hint)) is .Err(.Refused)) { return 906 }
+    if !((try blood_crypto.mldsa65_verify_with_context(dsa_pk, msg, std.bytes.of_str("bad-ctx"), det_sig)) is .Err(.Refused)) { return 907 }
+
+    // Verify X-Wing Go KAT keygen, deterministic encapsulation, and decapsulation.
     let xw_seed = seq_bytes(blood_crypto.XWING_SEED_LENGTH, 0x20u8)
     let xw_pk = blood_crypto.xwing_public(xw_seed)?
     if to_hex(blood_crypto.sha256(xw_pk)?) != "a1f324bc0701f1234fbba7b11901023b3644f3bb8c6eb4ee4368d7e859eb6228" { return 910 }
@@ -273,6 +279,18 @@ priv fn check_pq() -> i32 needs { blood_crypto.Native } fails { blood_crypto.Cry
     // Confirm random X-Wing round-trip works over WebCrypto X25519 + in-WASM ML-KEM-768.
     let xw_rand = blood_crypto.xwing_encapsulate(xw_pk)?
     if blood_crypto.xwing_decapsulate(xw_seed, xw_rand.ciphertext)? != xw_rand.shared_secret { return 914 }
+
+    // Reject unreduced ML-KEM-768 moduli in X-Wing public keys.
+    let bad_xw_pk = xw_pk.clone()
+    bad_xw_pk[0] = 0x01u8
+    bad_xw_pk[1] = 0x0du8
+    bad_xw_pk[2] = 0x00u8
+    if !((try blood_crypto.xwing_encapsulate_deterministic(bad_xw_pk, xw_eseed)) is .Err(.InvalidInput)) { return 915 }
+
+    // Reject all-zero low-order X25519 ciphertexts in X-Wing decapsulation.
+    let zero_xw_ct = xw_encap.ciphertext.clone()
+    for i in 1088..1120 { zero_xw_ct[i] = 0u8 }
+    if !((try blood_crypto.xwing_decapsulate(xw_seed, zero_xw_ct)) is .Err(.Refused)) { return 916 }
     0
 }
 

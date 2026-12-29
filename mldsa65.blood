@@ -12,6 +12,9 @@ pub const MLDSA65_SIGNATURE_LENGTH: u64 = 3309
 /// MLDSA65_MAX_CONTEXT_LENGTH is the maximum FIPS 204 ML-DSA context byte length.
 pub const MLDSA65_MAX_CONTEXT_LENGTH: u64 = 255
 
+/// MLDSA65_ZERO_RND is the all-zero 32-byte hedging buffer for deterministic FIPS 204 signing.
+priv const MLDSA65_ZERO_RND: [u8; 32] = [0u8; 32]
+
 /// MlDsa65KeyPair holds a generated 32-byte ML-DSA-65 seed and its 1952-byte public key.
 pub struct MlDsa65KeyPair {
     /// seed is the 32-byte secret key seed.
@@ -47,8 +50,15 @@ pub fn mldsa65_sign(seed: [u8], message: [u8]) -> Vec<u8> needs { Native } fails
 
 /// mldsa65_sign_with_context produces a hedged 3309-byte FIPS 204 ML-DSA-65 signature with context.
 pub fn mldsa65_sign_with_context(seed: [u8], message: [u8], context: [u8]) -> Vec<u8> needs { Native } fails { CryptoError } {
-    // Draw 32 bytes of hedging randomness, sign, and cleanse the temporary randomness before returning.
-    let rnd = random_bytes(MLDSA65_SEED_LENGTH)?
+    // Draw 32 bytes of hedging randomness on the stack, sign, and cleanse before returning.
+    let rnd: [u8; 32] = [0u8; 32]
+    let rand_status = Native.random(mut rnd[..])
+    if rand_status != 0 {
+        cleanse(mut rnd[..])
+        check(rand_status)?
+    }
+
+    // Produce the signature into a single output buffer and always wipe rnd.
     let out: Vec<u8> = Vec.filled(MLDSA65_SIGNATURE_LENGTH, 0u8)
     let status = Native.mldsa65_sign(seed, message, context, rnd, mut out[..])
     cleanse(mut rnd[..])
@@ -63,9 +73,8 @@ pub fn mldsa65_sign_deterministic(seed: [u8], message: [u8]) -> Vec<u8> needs { 
 
 /// mldsa65_sign_deterministic_with_context produces a deterministic 3309-byte FIPS 204 ML-DSA-65 signature with context.
 pub fn mldsa65_sign_deterministic_with_context(seed: [u8], message: [u8], context: [u8]) -> Vec<u8> needs { Native } fails { CryptoError } {
-    let rnd: Vec<u8> = Vec.filled(MLDSA65_SEED_LENGTH, 0u8)
     let out: Vec<u8> = Vec.filled(MLDSA65_SIGNATURE_LENGTH, 0u8)
-    check(Native.mldsa65_sign(seed, message, context, rnd, mut out[..]))?
+    check(Native.mldsa65_sign(seed, message, context, MLDSA65_ZERO_RND, mut out[..]))?
     out
 }
 
