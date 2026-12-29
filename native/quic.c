@@ -47,7 +47,7 @@ enum {
   PKEY_ED25519 = 1087,
   MBSTRING_UTF8 = 0x1000,
   CERTIFICATE_DAYS = 36500,
-  MAX_EXTENSION = 1024,
+  MAX_EXTENSION = 24576,
   WIRE_BUFFER = 1 << 20
 };
 
@@ -71,27 +71,33 @@ static int accept_certificate(void *store, void *data) {
 static int select_protocol(SSL *ssl, const unsigned char **out, unsigned char *out_len, const unsigned char *in,
                            unsigned int in_len, void *data) {
   (void)ssl, (void)data;
-  for (unsigned int i = 0; i < in_len; i += 1u + in[i]) {
-    if (in_len - i < sizeof ALPN || memcmp(in + i, ALPN, sizeof ALPN) != 0) continue;
-    *out = ALPN + 1;
-    *out_len = ALPN[0];
-    return ALPN_OK;
+  for (unsigned int i = 0; i < in_len;) {
+    unsigned int entry_len = in[i];
+    if (entry_len > in_len - i - 1u) break;
+    if (entry_len == ALPN[0] && memcmp(in + i + 1u, ALPN + 1, ALPN[0]) == 0) {
+      *out = ALPN + 1;
+      *out_len = ALPN[0];
+      return ALPN_OK;
+    }
+    i += 1u + entry_len;
   }
   return ALPN_FATAL;
 }
 
+/* add_key_extension attaches value as the raw DER octets of EXTENSION_OID without stack scratch buffers. */
 static int add_key_extension(const struct bc_evp_api *o, X509 *cert, const uint8_t *value, size_t len) {
-  static const char digits[] = "0123456789abcdef";
-  char text[4 + 2 * MAX_EXTENSION + 1] = "DER:";
-  if (len == 0 || len > MAX_EXTENSION) return 0;
-  for (size_t i = 0; i < len; i++) {
-    text[4 + 2 * i] = digits[value[i] >> 4];
-    text[5 + 2 * i] = digits[value[i] & 15];
+  if (value == NULL || len == 0 || len > MAX_EXTENSION) return 0;
+  ASN1_OBJECT *oid = o->OBJ_txt2obj(EXTENSION_OID, 1);
+  ASN1_STRING *octet = oid == NULL ? NULL : o->ASN1_OCTET_STRING_new();
+  X509_EXTENSION *extension = NULL;
+  int ok = oid != NULL && octet != NULL && o->ASN1_OCTET_STRING_set(octet, value, (int)len) == 1;
+  if (ok) {
+    extension = o->X509_EXTENSION_create_by_OBJ(NULL, oid, 0, octet);
+    ok = extension != NULL && o->X509_add_ext(cert, extension, -1) == 1;
   }
-  text[4 + 2 * len] = 0;
-  X509_EXTENSION *extension = o->X509V3_EXT_conf(NULL, NULL, EXTENSION_OID, text);
-  int ok = extension != NULL && o->X509_add_ext(cert, extension, -1) == 1;
   o->X509_EXTENSION_free(extension);
+  o->ASN1_OCTET_STRING_free(octet);
+  o->ASN1_OBJECT_free(oid);
   return ok;
 }
 
@@ -120,7 +126,10 @@ static int use_identity(const struct bc_evp_api *o, SSL_CTX *ctx, const uint8_t 
 
 SSL_CTX *bc_quic_identity_new(const uint8_t *seed, size_t seed_len, const uint8_t *extension, size_t extension_len) {
   const struct bc_evp_api *o = bc_openssl_quic();
-  if (o == NULL || seed_len != 32) return NULL;
+  if (o == NULL || seed == NULL || seed_len != 32 || extension == NULL || extension_len == 0 ||
+      extension_len > MAX_EXTENSION) {
+    return NULL;
+  }
   o->ERR_clear_error();
   SSL_CTX *ctx = o->SSL_CTX_new(o->OSSL_QUIC_server_method());
   if (ctx == NULL) return NULL;
@@ -181,7 +190,7 @@ struct bc_quic *bc_quic_new(SSL_CTX *identity, uint32_t mtu, uint32_t validate) 
 }
 
 static int set_peer(const struct bc_evp_api *o, struct bc_quic *endpoint, const uint8_t *address, size_t len, uint32_t port) {
-  if ((len != 4 && len != 16) || port > 65535) return 0;
+  if (endpoint == NULL || address == NULL || (len != 4 && len != 16) || port > 65535) return 0;
   return o->BIO_ADDR_rawmake(endpoint->peer, len == 4 ? AF_INET : AF_INET6, address, len, htons((uint16_t)port)) == 1;
 }
 
@@ -190,7 +199,7 @@ int bc_quic_feed(struct bc_quic *endpoint, const uint8_t *address, size_t addres
   const struct bc_evp_api *o = bc_openssl_quic();
   if (o == NULL) return BC_ERR_UNAVAILABLE;
   size_t done = 0;
-  if (!set_peer(o, endpoint, address, address_len, port)) return BC_ERR_INVALID;
+  if ((data == NULL && len > 0) || !set_peer(o, endpoint, address, address_len, port)) return BC_ERR_INVALID;
   BIO_MSG message = {.data = (void *)(uintptr_t)data, .data_len = len, .local = endpoint->peer};
   if (o->BIO_sendmmsg(endpoint->wire, &message, sizeof message, 1, 0, &done) != 1) o->ERR_clear_error();
   return BC_OK;
@@ -198,16 +207,21 @@ int bc_quic_feed(struct bc_quic *endpoint, const uint8_t *address, size_t addres
 
 int bc_quic_drain(struct bc_quic *endpoint, uint8_t *address, size_t address_cap, size_t *address_len, uint32_t *port,
                   uint8_t *out, size_t out_cap, size_t *out_len) {
+  if (address_len != NULL) *address_len = 0;
+  if (port != NULL) *port = 0;
+  if (out_len != NULL) *out_len = 0;
   const struct bc_evp_api *o = bc_openssl_quic();
   if (o == NULL) return BC_ERR_UNAVAILABLE;
+  if (endpoint == NULL || address == NULL || address_len == NULL || port == NULL || out == NULL || out_len == NULL ||
+      address_cap < 16) {
+    return BC_ERR_INVALID;
+  }
   size_t done = 0;
   BIO_MSG message = {.data = out, .data_len = out_cap, .local = endpoint->peer};
-  if (address_cap < 16) return BC_ERR_INVALID;
   if (o->BIO_recvmmsg(endpoint->wire, &message, sizeof message, 1, 0, &done) != 1 || done != 1) {
     o->ERR_clear_error();
     return BC_WANT_INPUT;
   }
-  *address_len = 0;
   if (o->BIO_ADDR_rawaddress(endpoint->peer, NULL, address_len) != 1 || *address_len > address_cap ||
       o->BIO_ADDR_rawaddress(endpoint->peer, address, address_len) != 1)
     return BC_ERR_FAILED;
@@ -304,23 +318,35 @@ int bc_quic_closed(SSL *connection) {
 
 int bc_quic_certificate(SSL *connection, uint8_t *key, size_t key_cap, size_t *key_len, uint8_t *extension,
                         size_t extension_cap, size_t *extension_len) {
+  if (key_len != NULL) *key_len = 0;
+  if (extension_len != NULL) *extension_len = 0;
   const struct bc_evp_api *o = bc_openssl_quic();
   if (o == NULL) return BC_ERR_UNAVAILABLE;
+  if (connection == NULL || key == NULL || key_len == NULL || extension == NULL || extension_len == NULL) {
+    return BC_ERR_INVALID;
+  }
   o->ERR_clear_error();
   X509 *cert = o->SSL_get0_peer_certificate(connection);
   ASN1_OBJECT *oid = o->OBJ_txt2obj(EXTENSION_OID, 1);
   int result = BC_ERR_REFUSED;
   if (cert != NULL && oid != NULL) {
-    int size = o->i2d_PUBKEY(o->X509_get0_pubkey(cert), NULL);
+    EVP_PKEY *pubkey = o->X509_get0_pubkey(cert);
+    int size = pubkey == NULL ? 0 : o->i2d_PUBKEY(pubkey, NULL);
     int at = o->X509_get_ext_by_OBJ(cert, oid, -1);
-    ASN1_STRING *value = at < 0 ? NULL : o->X509_EXTENSION_get_data(o->X509_get_ext(cert, at));
+    int dup = at < 0 ? -1 : o->X509_get_ext_by_OBJ(cert, oid, at);
+    ASN1_STRING *value = (at < 0 || dup >= 0) ? NULL : o->X509_EXTENSION_get_data(o->X509_get_ext(cert, at));
     int value_len = value == NULL ? 0 : o->ASN1_STRING_length(value);
-    if (size > 0 && (size_t)size <= key_cap && value_len > 0 && (size_t)value_len <= extension_cap) {
+    const unsigned char *value_data = value == NULL ? NULL : o->ASN1_STRING_get0_data(value);
+    if (size > 0 && (size_t)size <= key_cap && value_data != NULL && value_len > 0 &&
+        (size_t)value_len <= MAX_EXTENSION && (size_t)value_len <= extension_cap) {
       unsigned char *end = key;
-      *key_len = (size_t)o->i2d_PUBKEY(o->X509_get0_pubkey(cert), &end);
-      memcpy(extension, o->ASN1_STRING_get0_data(value), (size_t)value_len);
-      *extension_len = (size_t)value_len;
-      result = BC_OK;
+      int written = o->i2d_PUBKEY(pubkey, &end);
+      if (written == size) {
+        memcpy(extension, value_data, (size_t)value_len);
+        *key_len = (size_t)written;
+        *extension_len = (size_t)value_len;
+        result = BC_OK;
+      }
     }
   }
   o->ASN1_OBJECT_free(oid);

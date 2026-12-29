@@ -1,5 +1,8 @@
 namespace blood_crypto
 
+/// QUIC_MAX_EXTENSION_LENGTH is the largest QUIC peer certificate extension payload in bytes.
+pub const QUIC_MAX_EXTENSION_LENGTH: u64 = 24576
+
 /// QuicStep describes the outcome of a non-blocking QUIC operation.
 @derive(Copy, Eq, Show)
 pub enum QuicStep {
@@ -48,6 +51,7 @@ priv fn quic_step(status: i32) -> QuicStep fails { CryptoError } {
 /// new creates a QuicIdentity from a 32-byte Ed25519 seed and certificate extension bytes.
 pub fn QuicIdentity.new(seed: [u8], extension: [u8]) -> QuicIdentity needs { Native } fails { CryptoError } {
     if !has_quic() { fail .Unavailable }
+    if seed.len() != KEY_LENGTH || extension.len() == 0 || extension.len() > QUIC_MAX_EXTENSION_LENGTH { fail .InvalidInput }
     let .Some(handle) = Native.quic_identity_new(seed, extension) else { fail .Failed }
     QuicIdentity { handle }
 }

@@ -488,7 +488,10 @@ typedef struct {
   X(int, BIO_ADDR_rawmake, (BIO_ADDR *, int, const void *, size_t, unsigned short))                  \
   X(int, BIO_ADDR_rawaddress, (const BIO_ADDR *, void *, size_t *))                                  \
   X(unsigned short, BIO_ADDR_rawport, (const BIO_ADDR *))                                            \
-  X(X509_EXTENSION *, X509V3_EXT_conf, (void *, void *, const char *, const char *))                 \
+  X(ASN1_STRING *, ASN1_OCTET_STRING_new, (void))                                                    \
+  X(int, ASN1_OCTET_STRING_set, (ASN1_STRING *, const unsigned char *, int))                         \
+  X(void, ASN1_OCTET_STRING_free, (ASN1_STRING *))                                                   \
+  X(X509_EXTENSION *, X509_EXTENSION_create_by_OBJ, (X509_EXTENSION **, const ASN1_OBJECT *, int, ASN1_STRING *)) \
   X(ASN1_STRING *, X509_time_adj_ex, (ASN1_STRING *, int, long, void *))                             \
   X(ASN1_OBJECT *, OBJ_txt2obj, (const char *, int))                                                 \
   X(void, ASN1_OBJECT_free, (ASN1_OBJECT *))                                                         \

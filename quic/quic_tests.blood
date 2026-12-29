@@ -1,0 +1,257 @@
+namespace blood_crypto
+
+/// QUIC_TEST_CLIENT_ADDR is the loopback IPv4 address used by the dialing endpoint in tests.
+priv const QUIC_TEST_CLIENT_ADDR: [u8; 4] = [127u8, 0u8, 0u8, 1u8]
+
+/// QUIC_TEST_SERVER_ADDR is the loopback IPv6 address used by the listening endpoint in tests.
+priv const QUIC_TEST_SERVER_ADDR: [u8; 16] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8]
+
+/// QUIC_TEST_CLIENT_PORT is the UDP port used by the dialing endpoint in tests.
+priv const QUIC_TEST_CLIENT_PORT: u32 = 41001
+
+/// QUIC_TEST_SERVER_PORT is the UDP port used by the listening endpoint in tests.
+priv const QUIC_TEST_SERVER_PORT: u32 = 41002
+
+/// QUIC_ED25519_SPKI_HEADER is the fixed 12-byte X.509 SPKI prefix for Ed25519 keys.
+priv const QUIC_ED25519_SPKI_HEADER: [u8; 12] = [0x30u8, 0x2au8, 0x30u8, 0x05u8, 0x06u8, 0x03u8, 0x2bu8, 0x65u8, 0x70u8, 0x03u8, 0x21u8, 0x00u8]
+
+/// der_length_bytes encodes length using minimal DER length octets.
+priv fn der_length_bytes(length: u64) -> Vec<u8> {
+    if length < 128 { return [length.to_u8()] }
+    if length < 256 { return [0x81u8, length.to_u8()] }
+    [0x82u8, (length >> 8).to_u8(), (length & 0xffu64).to_u8()]
+}
+
+/// build_der_extension builds a DER SEQUENCE of two OCTET STRINGs whose total encoded size is total_length.
+/// The structure matches a delegated post-quantum peer key bundle plus signature extension.
+priv fn build_der_extension(total_length: u64, salt: u8) -> Vec<u8> {
+    // Size the two inner OCTET STRING payloads so the outer SEQUENCE equals total_length bytes.
+    let sig_len: u64 = if total_length > 4096 { MLDSA65_SIGNATURE_LENGTH } else { SIGNATURE_LENGTH }
+    let header_len: u64 = if total_length >= 260 { 4 } else if total_length >= 131 { 3 } else { 2 }
+    let sig_hdr: u64 = 1 + der_length_bytes(sig_len).len()
+    let body_len = total_length - header_len
+    let key_hdr: u64 = if body_len - sig_hdr - sig_len >= 260 { 4 } else if body_len - sig_hdr - sig_len >= 131 { 3 } else { 2 }
+    let key_len = body_len - sig_hdr - sig_len - key_hdr
+
+    // Assemble the outer SEQUENCE and deterministic non-repeating inner payload bytes.
+    let out: Vec<u8> = Vec.with_capacity(total_length)
+    out.push(0x30u8)
+    out.append_copy(der_length_bytes(body_len))
+    out.push(0x04u8)
+    out.append_copy(der_length_bytes(key_len))
+    for i in 0..key_len { out.push(((i * 13 + salt.to_u64()) % 251).to_u8()) }
+
+    // Append the second OCTET STRING representing the delegation signature.
+    out.push(0x04u8)
+    out.append_copy(der_length_bytes(sig_len))
+    for i in 0..sig_len { out.push(((i * 17 + salt.to_u64() + 7) % 251).to_u8()) }
+    out
+}
+
+/// quic_carry moves all queued datagrams between client and server endpoints until quiescence.
+priv fn quic_carry(mut client: QuicEndpoint, mut server: QuicEndpoint) -> u64 needs { Native } fails { CryptoError } {
+    // Pump both endpoints until neither produces another datagram.
+    let moved_count: u64 = 0
+    let active = true
+    while active {
+        active = false
+        client.tick()?
+        while client.drain()? is .Some(datagram) {
+            server.feed(QUIC_TEST_CLIENT_ADDR, QUIC_TEST_CLIENT_PORT, datagram.data)?
+            moved_count += 1
+            active = true
+        }
+        server.tick()?
+        while server.drain()? is .Some(datagram) {
+            client.feed(QUIC_TEST_SERVER_ADDR, QUIC_TEST_SERVER_PORT, datagram.data)?
+            moved_count += 1
+            active = true
+        }
+    }
+    moved_count
+}
+
+/// QuicRoundTrip holds the certificates and stream payload observed across a mutual QUIC handshake.
+priv struct QuicRoundTrip {
+    /// client_saw is the server certificate extracted by the dialing client.
+    priv client_saw: QuicPeerCert
+    /// server_saw is the client certificate extracted by the listening server.
+    priv server_saw: QuicPeerCert
+    /// received is the application stream payload read by the server.
+    priv received: Vec<u8>
+    /// datagrams is the total number of UDP datagrams moved during the handshake and stream exchange.
+    priv datagrams: u64
+}
+
+/// quic_accept_connection pumps datagrams until server accepts an incoming QUIC connection.
+priv fn quic_accept_connection(mut client: QuicEndpoint, mut server: QuicEndpoint) -> (QuicConnection, u64) needs { Native } fails { CryptoError } {
+    let datagrams: u64 = 0
+    for _ in 0..512 {
+        datagrams += quic_carry(mut client, mut server)?
+        if server.accept() is .Some(conn) { return (move conn, datagrams) }
+    }
+    fail .Failed
+}
+
+/// quic_exchange runs a full mutual TLS 1.3 QUIC handshake, extracts both peer certificates, and echoes a stream message.
+priv fn quic_exchange(
+    client_seed: [u8],
+    client_ext: [u8],
+    server_seed: [u8],
+    server_ext: [u8],
+    mtu: u32,
+    validate: bool,
+    payload: [u8],
+) -> QuicRoundTrip needs { Native } fails { CryptoError } {
+    // Create both identities and memory-buffered QUIC endpoints.
+    let client_id = QuicIdentity.new(client_seed, client_ext)?
+    defer client_id.free()
+    let server_id = QuicIdentity.new(server_seed, server_ext)?
+    defer server_id.free()
+    let client = QuicEndpoint.new(client_id, mtu, false)?
+    defer client.free()
+    let server = QuicEndpoint.new(server_id, mtu, validate)?
+    defer server.free()
+
+    // Dial the server and pump datagrams until the server accepts the connection.
+    let outgoing = client.dial(QUIC_TEST_SERVER_ADDR, QUIC_TEST_SERVER_PORT, 10_000)?
+    defer outgoing.free()
+    assert (try outgoing.peer_certificate()) is .Err(.Refused)
+    let _ = outgoing.handshake()?
+    let (incoming, datagrams) = quic_accept_connection(mut client, mut server)?
+    defer incoming.free()
+
+    // Advance both TLS 1.3 handshakes to Ready across fragmented CRYPTO frames.
+    let ready = false
+    for _ in 0..512 {
+        datagrams += quic_carry(mut client, mut server)?
+        let out_step = outgoing.handshake()?
+        let in_step = incoming.handshake()?
+        if out_step == .Ready && in_step == .Ready {
+            ready = true
+            break
+        }
+    }
+    if !ready { fail .Failed }
+
+    // Extract peer certificates from both sides before exchanging stream bytes.
+    let client_saw = outgoing.peer_certificate()?
+    let server_saw = incoming.peer_certificate()?
+    let .Some(writer) = outgoing.open_stream() else { fail .Failed }
+    defer writer.free()
+    let (_, wrote) = writer.write(payload)?
+    if wrote != payload.len() { fail .Failed }
+    writer.finish()?
+    datagrams += quic_carry(mut client, mut server)?
+
+    // Read the echoed stream payload on the server side and close cleanly.
+    let .Some(reader) = incoming.accept_stream() else { fail .Failed }
+    defer reader.free()
+    let received: Vec<u8> = []
+    for _ in 0..64 {
+        datagrams += quic_carry(mut client, mut server)?
+        let (step, chunk) = reader.read(1024)?
+        received.append_copy(chunk)
+        if step == .Closed { break }
+    }
+    let _ = outgoing.close(0, true)?
+    datagrams += quic_carry(mut client, mut server)?
+    QuicRoundTrip { client_saw, server_saw, received, datagrams }
+}
+
+/// expected_spki returns the 44-byte X.509 SPKI DER encoding for the Ed25519 key derived from seed.
+priv fn expected_spki(seed: [u8]) -> Vec<u8> needs { Native } fails { CryptoError } {
+    let out: Vec<u8> = QUIC_ED25519_SPKI_HEADER.to_vec()
+    out.append_copy(ed25519_public(seed)?)
+    out
+}
+
+test "quic: 12 KiB post-quantum certificate extension round-trips mutually over TLS 1.3" {
+    provide { Native } {
+        let client_seed = pattern(KEY_LENGTH)
+        let server_seed = counter_bytes(KEY_LENGTH)
+        let client_ext = build_der_extension(12000, 11u8)
+        let server_ext = build_der_extension(12000, 29u8)
+        assert client_ext.len() == 12000
+        assert server_ext.len() == 12000
+        assert client_ext != server_ext
+
+        // On hosts without OpenSSL 3.5+ QUIC support, identity creation reports Unavailable.
+        if !has_quic() {
+            assert backend_for(.Quic) == .None
+            match try QuicIdentity.new(client_seed, client_ext) {
+                .Ok(id) => { id.free(); assert false }
+                .Err(err) => assert err == .Unavailable
+            }
+            return
+        }
+
+        // Verify both minimum 1200-byte MTU fragmentation and standard 1452-byte MTU handshakes.
+        assert backend_for(.Quic) == .OpenSsl
+        let expected_client_spki = expected_spki(client_seed)?
+        let expected_server_spki = expected_spki(server_seed)?
+        let msg = std.bytes.of_str("pq-quic-12k-extension")
+        for mtu in [1200u32, 1452u32] {
+            let result = quic_exchange(client_seed, client_ext, server_seed, server_ext, mtu, false, msg)?
+            assert result.datagrams > 20
+            assert result.client_saw.public_key_der == expected_server_spki
+            assert result.server_saw.public_key_der == expected_client_spki
+            assert result.client_saw.extension_der == server_ext
+            assert result.server_saw.extension_der == client_ext
+            assert result.received == msg
+        }
+
+        // Also confirm address-validation Retry handshakes carry 12 KiB extensions cleanly.
+        let validated = quic_exchange(client_seed, client_ext, server_seed, server_ext, 1200u32, true, msg)?
+        assert validated.client_saw.extension_der == server_ext
+        assert validated.server_saw.extension_der == client_ext
+        assert validated.received == msg
+    }
+}
+
+test "quic: extension size boundaries from 106 bytes to 24 KiB and fail-closed rejections" {
+    provide { Native } {
+        let client_seed = pattern(KEY_LENGTH)
+        let server_seed = counter_bytes(KEY_LENGTH)
+        if !has_quic() { return }
+
+        // Exercise 1-byte (106 B), 0x81 (128 B), 0x82 (256 B), and exact cap (24576 B) DER lengths.
+        let msg = std.bytes.of_str("bounds-ok")
+        for size in [106u64, 128u64, 256u64, QUIC_MAX_EXTENSION_LENGTH] {
+            let client_ext = build_der_extension(size, 3u8)
+            let server_ext = build_der_extension(size, 5u8)
+            assert client_ext.len() == size
+            assert server_ext.len() == size
+            let result = quic_exchange(client_seed, client_ext, server_seed, server_ext, 1200u32, false, msg)?
+            assert result.client_saw.extension_der == server_ext
+            assert result.server_saw.extension_der == client_ext
+            assert result.received == msg
+        }
+
+        // Empty extensions, oversized extensions, and wrong seed lengths fail closed at the Blood API.
+        let too_large = Vec.filled(QUIC_MAX_EXTENSION_LENGTH + 1, 0x42u8)
+        let huge = Vec.filled(65536, 0x42u8)
+        match try QuicIdentity.new(client_seed, []) {
+            .Ok(id) => { id.free(); assert false }
+            .Err(err) => assert err == .InvalidInput
+        }
+        match try QuicIdentity.new(client_seed, too_large) {
+            .Ok(id) => { id.free(); assert false }
+            .Err(err) => assert err == .InvalidInput
+        }
+        match try QuicIdentity.new(client_seed, huge) {
+            .Ok(id) => { id.free(); assert false }
+            .Err(err) => assert err == .InvalidInput
+        }
+        match try QuicIdentity.new(client_seed[..31].to_vec(), [1u8, 2u8, 3u8]) {
+            .Ok(id) => { id.free(); assert false }
+            .Err(err) => assert err == .InvalidInput
+        }
+
+        // Direct native FFI calls also fail closed without leaking or crashing.
+        assert Native.quic_identity_new(client_seed, []) is .None
+        assert Native.quic_identity_new(client_seed, too_large) is .None
+        assert Native.quic_identity_new(client_seed, huge) is .None
+        assert Native.quic_identity_new(client_seed[..31], [1u8, 2u8, 3u8]) is .None
+    }
+}
