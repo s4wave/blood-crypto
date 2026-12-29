@@ -358,6 +358,31 @@ test "BLAKE3 output lengths and derived key lengths" {
         assert derived.len() == 48
         assert to_hex(derived[..32].to_vec()) == to_hex(blake3_derive_key("context one", std.bytes.of_str("input"))?)
         assert derived != blake3_derive_key_len("context two", std.bytes.of_str("input"), 48)?
+
+        // Official BLAKE3 sequential (i % 251) vectors across single-block, chunk, 4-way, 8-way, and deep Merkle boundaries.
+        assert to_hex(blake3(pattern(1))?) == "2d3adedff11b61f14c886e35afa036736dcd87a74d27b5c1510225d0f592e213"
+        assert to_hex(blake3(pattern(63))?) == "e9bc37a594daad83be9470df7f7b3798297c3d834ce80ba85d6e207627b7db7b"
+        assert to_hex(blake3(pattern(64))?) == "4eed7141ea4a5cd4b788606bd23f46e212af9cacebacdc7d1f4c6dc7f2511b98"
+        assert to_hex(blake3(pattern(65))?) == "de1e5fa0be70df6d2be8fffd0e99ceaa8eb6e8c93a63f2d8d1c30ecb6b263dee"
+        assert to_hex(blake3(pattern(1024))?) == "42214739f095a406f3fc83deb889744ac00df831c10daa55189b5d121c855af7"
+        assert to_hex(blake3(pattern(1025))?) == "d00278ae47eb27b34faecf67b4fe263f82d5412916c1ffd97c8cb7fb814b8444"
+        assert to_hex(blake3(pattern(2048))?) == "e776b6028c7cd22a4d0ba182a8bf62205d2ef576467e838ed6f2529b85fba24a"
+        assert to_hex(blake3(pattern(4096))?) == "015094013f57a5277b59d8475c0501042c0b642e531b0a1c8f58d2163229e969"
+        assert to_hex(blake3(pattern(4097))?) == "9b4052b38f1c5fc8b1f9ff7ac7b27cd242487b3d890d15c96a1c25b8aa0fb995"
+        assert to_hex(blake3(pattern(8192))?) == "aae792484c8efe4f19e2ca7d371d8c467ffb10748d8a5a1ae579948f718a2a63"
+        assert to_hex(blake3(pattern(8193))?) == "bab6c09cb8ce8cf459261398d2e7aef35700bf488116ceb94a36d0f5f1b7bc3b"
+        assert to_hex(blake3(pattern(16384))?) == "f875d6646de28985646f34ee13be9a576fd515f76b5b0a26bb324735041ddde4"
+        assert to_hex(blake3(pattern(65536))?) == "68d647e619a930e7b1082f74f334b0c65a315725569bdc123f0ee11881717bfe"
+
+        // Non-block-aligned XOF output on an unaligned multi-chunk input matches the reference prefix.
+        let xof_8193 = blake3_len(pattern(8193), 131)?
+        assert to_hex(xof_8193[..64]) ==
+            "bab6c09cb8ce8cf459261398d2e7aef35700bf488116ceb94a36d0f5f1b7bc3bb2282aa69be089359ea1154b9a9286c4a56af4de975a9aa4a5c497654914d279"
+        assert to_hex(xof_8193[64..]) ==
+            "bea60bb6d2cf7225a2fa0ff5ef56bbe4b149f3ed15860f78b4e2ad04e158e375c1e0c0b551cd7dfc82f1b155c11b6b3ed51ec9edb30d133653bb5709d1dbd55f4e1ff6"
+        for out_len in [1u64, 31u64, 32u64, 33u64, 63u64, 64u64, 65u64] {
+            assert blake3_len(pattern(8193), out_len)? == xof_8193[..out_len].to_vec()
+        }
     }
 }
 
@@ -381,6 +406,24 @@ test "HMAC key and message boundaries, HKDF limits, scrypt limits" {
         assert to_hex(hmac_sha1(std.bytes.of_str("key"), [])?) == "f42bb0eeb018ebbd4597ae7213711ec60760843f"
         assert (try hmac_sha256([], [1u8])) is .Err(.InvalidInput)
         assert hmac_sha256(Vec.filled(100, 0x11u8), [1u8])?.len() == SHA256_LENGTH
+
+        // RFC 5869 Test Case 2 (80-byte IKM, salt, info -> 82-byte 3-block OKM) and exact block boundaries.
+        let tc2_ikm: Vec<u8> = Vec.with_capacity(80)
+        let tc2_salt: Vec<u8> = Vec.with_capacity(80)
+        let tc2_info: Vec<u8> = Vec.with_capacity(80)
+        for i in 0..80 {
+            tc2_ikm.push(i.to_u8())
+            tc2_salt.push((0x60u64 + i).to_u8())
+            tc2_info.push((0xb0u64 + i).to_u8())
+        }
+        let tc2_okm = hkdf_sha256(tc2_salt, tc2_ikm, tc2_info, 82)?
+        assert to_hex(tc2_okm[..41]) ==
+            "b11e398dc80327a1c8e7f78c596a49344f012eda2d4efad8a050cc4c19afa97c59045a99cac7827271"
+        assert to_hex(tc2_okm[41..]) ==
+            "cb41c65e590e09da3275600c2f09b8367793a9aca3db71cc30c58179ec3e87c14c01d5c1f3434f1d87"
+        for cut in [1u64, 31u64, 32u64, 33u64, 63u64, 64u64, 65u64] {
+            assert hkdf_sha256(tc2_salt, tc2_ikm, tc2_info, cut)? == tc2_okm[..cut].to_vec()
+        }
 
         // HKDF takes a salt of zero length and rejects an empty secret or a length over 255 blocks.
         let ikm = std.enc.hex_decode_vec("0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b")?

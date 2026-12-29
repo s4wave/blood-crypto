@@ -52,8 +52,12 @@ pub fn TlsConnection.read(mut conn: TlsConnection, max_bytes: u64) -> (TlsStep, 
     let step = tls_step(Native.tls_read(conn.handle, mut out[..], mut read))?
     let count = read.to_u64()
 
-    // Shrink the vector to the exact number of decrypted bytes.
+    // Reuse out directly via truncate when at least half full; copy only short reads.
     if count == 0 { return (step, []) }
+    if count * 2 >= max_bytes {
+        out.truncate(count)
+        return (step, out)
+    }
     (step, out[..count].to_vec())
 }
 

@@ -369,6 +369,24 @@ test "ML-DSA-65 FIPS 204 OpenSSL 3.6 KATs, z-norm bounds, and strict HintBitUnpa
         assert (try mldsa65_verify(Vec.filled(1953, 0u8), msg, zero_sig)) is .Err(.InvalidInput)
         assert (try mldsa65_verify(zero_pk, msg, Vec.filled(3308, 0u8))) is .Err(.InvalidInput)
         assert (try mldsa65_verify(zero_pk, msg, Vec.filled(3310, 0u8))) is .Err(.InvalidInput)
+
+        // Multi-seed rejection sampling and non-block-aligned message lengths (0, 1, 135, 136, 137, 4097 bytes).
+        let long_msg = keccak_pattern(4097)
+        let msg_lens = [0u64, 1u64, 135u64, 136u64, 137u64, 4097u64]
+        for s_idx in 0..6 {
+            let s = seq_bytes(MLDSA65_SEED_LENGTH, (0x40u64 + s_idx * 19u64).to_u8())
+            let p = mldsa65_public(s)?
+            let m = long_msg[..msg_lens[s_idx]]
+            let sig_a = mldsa65_sign_deterministic(s, m)?
+            let sig_b = mldsa65_sign_deterministic(s, m)?
+            assert sig_a == sig_b
+            mldsa65_verify(p, m, sig_a)?
+            if m.len() > 0 {
+                let flipped = m.to_vec()
+                flipped[m.len() - 1] = flipped[m.len() - 1] ^ 1u8
+                assert (try mldsa65_verify(p, flipped, sig_a)) is .Err(.Refused)
+            }
+        }
     }
 }
 

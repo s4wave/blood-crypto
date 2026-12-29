@@ -21,8 +21,12 @@ pub fn QuicStream.read(mut stream: QuicStream, max_bytes: u64) -> (QuicStep, Vec
     let step = quic_step(Native.quic_read(stream.handle, mut out[..], mut read))?
     let count = read.to_u64()
 
-    // Slice to the exact number of bytes read.
+    // Reuse out directly via truncate when at least half full; copy only short reads.
     if count == 0 { return (step, []) }
+    if count * 2 >= max_bytes {
+        out.truncate(count)
+        return (step, out)
+    }
     (step, out[..count].to_vec())
 }
 

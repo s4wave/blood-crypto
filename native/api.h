@@ -545,6 +545,7 @@ struct bc_evp_api {
   BC_QUIC_CRYPTO_FUNCTIONS(BC_FIELD)
   BC_QUIC_SSL_FUNCTIONS(BC_FIELD)
   void (*CRYPTO_hchacha20)(uint8_t *, const uint8_t *, const uint8_t *);
+  ASN1_OBJECT *quic_ext_oid;
 #undef BC_FIELD
 };
 

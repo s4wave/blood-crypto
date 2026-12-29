@@ -82,9 +82,11 @@ enum {
   SHA256_STATE_INLINE_CAP = SHA256_STATE_BYTES - SHA256_STATE_HEADER
 };
 
+static void *(*const volatile bc_volatile_memset)(void *, int, size_t) = memset;
+
 void bc_volatile_zero(uint8_t *data, size_t len) {
-  volatile uint8_t *p = data;
-  while (len--) *p++ = 0;
+  if (len == 0 || data == NULL) return;
+  bc_volatile_memset(data, 0, len);
 }
 
 uint32_t bc_available_backends(void) { return bc_host_available_backends(); }
@@ -93,11 +95,13 @@ uint32_t bc_backend_for(uint32_t cap) { return bc_host_backend_for(cap); }
 
 int bc_random(uint8_t *out, size_t out_len) {
   if (out_len == 0) return BC_OK;
+  if (out == NULL) return BC_ERR_INVALID;
   return bc_host_random(out, out_len);
 }
 
 int bc_cleanse(uint8_t *data, size_t len) {
   if (len == 0) return BC_OK;
+  if (data == NULL) return BC_ERR_INVALID;
   bc_volatile_zero(data, len);
   return BC_OK;
 }
@@ -106,12 +110,14 @@ int bc_cleanse(uint8_t *data, size_t len) {
 int bc_constant_time_eq(const uint8_t *a, size_t a_len, const uint8_t *b, size_t b_len) {
   if (a_len != b_len) return 0;
   if (a_len == 0) return 1;
+  if (a == NULL || b == NULL) return 0;
   volatile uint8_t diff = 0;
   for (size_t i = 0; i < a_len; i++) diff = (uint8_t)(diff | (uint8_t)(a[i] ^ b[i]));
   return diff == 0 ? 1 : 0;
 }
 
 int bc_digest(uint32_t kind, const uint8_t *data, size_t len, uint8_t *out, size_t out_len) {
+  if (out == NULL || (len != 0 && data == NULL)) return BC_ERR_INVALID;
   const uint8_t *src = len == 0 ? (const uint8_t *)"" : data;
   if (kind == BC_DIGEST_SHA256) {
     if (out_len != 32) return BC_ERR_INVALID;
@@ -145,7 +151,7 @@ struct bc_sha256_ctx *bc_sha256_new(void) {
 }
 
 int bc_sha256_update(struct bc_sha256_ctx *ctx, const uint8_t *data, size_t len) {
-  if (ctx == NULL) return BC_ERR_INVALID;
+  if (ctx == NULL || (len != 0 && data == NULL)) return BC_ERR_INVALID;
   if (len == 0) return BC_OK;
   if (len > SIZE_MAX - ctx->len) return BC_ERR_INVALID;
   size_t need = ctx->len + len;
@@ -195,7 +201,7 @@ struct bc_sha256_ctx *bc_sha256_clone(const struct bc_sha256_ctx *ctx) {
 }
 
 int bc_sha256_final(struct bc_sha256_ctx *ctx, uint8_t *out, size_t out_len) {
-  if (ctx == NULL || out_len != SHA256_SIZE) return BC_ERR_INVALID;
+  if (ctx == NULL || out == NULL || out_len != SHA256_SIZE) return BC_ERR_INVALID;
   const uint8_t *src = ctx->len == 0 ? (const uint8_t *)"" : ctx->buf;
   return bc_host_digest(BC_DIGEST_SHA256, src, ctx->len, out, out_len);
 }
@@ -252,7 +258,7 @@ static struct bc_sha256_node *sha256_node_new(struct bc_sha256_node *prev, const
 }
 
 int bc_sha256_state_init(uint8_t *state, size_t state_len) {
-  if (state_len != SHA256_STATE_BYTES) return BC_ERR_INVALID;
+  if (state == NULL || state_len != SHA256_STATE_BYTES) return BC_ERR_INVALID;
   if (bc_host_backend_for(BC_CAP_SHA256) == BC_BACKEND_NONE) return BC_ERR_UNAVAILABLE;
   memset(state, 0, state_len);
   state[0] = BC_BACKEND_WEBCRYPTO;
@@ -260,7 +266,8 @@ int bc_sha256_state_init(uint8_t *state, size_t state_len) {
 }
 
 int bc_sha256_state_update(uint8_t *state, size_t state_len, const uint8_t *data, size_t len) {
-  if (state_len != SHA256_STATE_BYTES || state[0] != BC_BACKEND_WEBCRYPTO) return BC_ERR_INVALID;
+  if (state == NULL || (len != 0 && data == NULL) || state_len != SHA256_STATE_BYTES || state[0] != BC_BACKEND_WEBCRYPTO)
+    return BC_ERR_INVALID;
   if (len == 0) return BC_OK;
 
   if (state[1] == 0) {
@@ -288,7 +295,8 @@ int bc_sha256_state_update(uint8_t *state, size_t state_len, const uint8_t *data
 }
 
 int bc_sha256_state_sum(const uint8_t *state, size_t state_len, uint8_t *out, size_t out_len) {
-  if (state_len != SHA256_STATE_BYTES || out_len != SHA256_SIZE || state[0] != BC_BACKEND_WEBCRYPTO) {
+  if (state == NULL || out == NULL || state_len != SHA256_STATE_BYTES || out_len != SHA256_SIZE ||
+      state[0] != BC_BACKEND_WEBCRYPTO) {
     return BC_ERR_INVALID;
   }
   if (state[1] == 0) {
@@ -318,6 +326,9 @@ int bc_sha256_state_sum(const uint8_t *state, size_t state_len, uint8_t *out, si
  * BLAKE3 1.8.9 (runs directly in WASM, zero JS calls)
  * ------------------------------------------------------------------------- */
 int bc_blake3(const uint8_t *context, size_t context_len, const uint8_t *data, size_t len, uint8_t *out, size_t out_len) {
+  if ((context_len != 0 && context == NULL) || (len != 0 && data == NULL) || (out_len != 0 && out == NULL)) {
+    return BC_ERR_INVALID;
+  }
   blake3_hasher hasher;
   if (context_len == 0) {
     blake3_hasher_init(&hasher);
@@ -334,15 +345,17 @@ int bc_blake3(const uint8_t *context, size_t context_len, const uint8_t *data, s
  * WebCrypto-backed MAC, KDF, asymmetric keys, and AES-256-GCM
  * ------------------------------------------------------------------------- */
 int bc_hmac_sha256(const uint8_t *key, size_t key_len, const uint8_t *data, size_t len, uint8_t *out, size_t out_len) {
-  if (key_len == 0 || key_len > INT_MAX || out_len != SHA256_SIZE) return BC_ERR_INVALID;
+  if (key == NULL || out == NULL || (len != 0 && data == NULL) || key_len == 0 || key_len > INT_MAX ||
+      out_len != SHA256_SIZE)
+    return BC_ERR_INVALID;
   const uint8_t *src = len == 0 ? (const uint8_t *)"" : data;
   return bc_host_hmac_sha256(key, key_len, src, len, out, out_len);
 }
 
 int bc_hkdf_sha256(const uint8_t *salt, size_t salt_len, const uint8_t *ikm, size_t ikm_len, const uint8_t *info,
                    size_t info_len, uint8_t *out, size_t out_len) {
-  if (ikm_len == 0 || ikm_len > INT_MAX || salt_len > INT_MAX || info_len > 1024 || out_len == 0 ||
-      out_len > 255 * SHA256_SIZE) {
+  if (ikm == NULL || out == NULL || (salt_len != 0 && salt == NULL) || (info_len != 0 && info == NULL) || ikm_len == 0 ||
+      ikm_len > INT_MAX || salt_len > INT_MAX || info_len > 1024 || out_len == 0 || out_len > 255 * SHA256_SIZE) {
     return BC_ERR_INVALID;
   }
   const uint8_t *sp = salt_len == 0 ? (const uint8_t *)"" : salt;
@@ -351,30 +364,33 @@ int bc_hkdf_sha256(const uint8_t *salt, size_t salt_len, const uint8_t *ikm, siz
 }
 
 int bc_ed25519_public(const uint8_t *seed, size_t seed_len, uint8_t *out, size_t out_len) {
-  if (seed_len != KEY_SIZE || out_len != KEY_SIZE) return BC_ERR_INVALID;
+  if (seed == NULL || out == NULL || seed_len != KEY_SIZE || out_len != KEY_SIZE) return BC_ERR_INVALID;
   return bc_host_ed25519_public(seed, seed_len, out, out_len);
 }
 
 int bc_ed25519_sign(const uint8_t *seed, size_t seed_len, const uint8_t *msg, size_t msg_len, uint8_t *out, size_t out_len) {
-  if (seed_len != KEY_SIZE || out_len != SIGNATURE_SIZE) return BC_ERR_INVALID;
+  if (seed == NULL || out == NULL || (msg_len != 0 && msg == NULL) || seed_len != KEY_SIZE || out_len != SIGNATURE_SIZE)
+    return BC_ERR_INVALID;
   const uint8_t *m = msg_len == 0 ? (const uint8_t *)"" : msg;
   return bc_host_ed25519_sign(seed, seed_len, m, msg_len, out, out_len);
 }
 
 int bc_ed25519_verify(const uint8_t *key, size_t key_len, const uint8_t *msg, size_t msg_len, const uint8_t *sig,
                       size_t sig_len) {
-  if (key_len != KEY_SIZE || sig_len != SIGNATURE_SIZE) return BC_ERR_INVALID;
+  if (key == NULL || sig == NULL || (msg_len != 0 && msg == NULL) || key_len != KEY_SIZE || sig_len != SIGNATURE_SIZE)
+    return BC_ERR_INVALID;
   const uint8_t *m = msg_len == 0 ? (const uint8_t *)"" : msg;
   return bc_host_ed25519_verify(key, key_len, m, msg_len, sig, sig_len);
 }
 
 int bc_x25519_public(const uint8_t *key, size_t key_len, uint8_t *out, size_t out_len) {
-  if (key_len != KEY_SIZE || out_len != KEY_SIZE) return BC_ERR_INVALID;
+  if (key == NULL || out == NULL || key_len != KEY_SIZE || out_len != KEY_SIZE) return BC_ERR_INVALID;
   return bc_host_x25519_public(key, key_len, out, out_len);
 }
 
 int bc_x25519_shared(const uint8_t *key, size_t key_len, const uint8_t *peer, size_t peer_len, uint8_t *out, size_t out_len) {
-  if (key_len != KEY_SIZE || peer_len != KEY_SIZE || out_len != KEY_SIZE) return BC_ERR_INVALID;
+  if (key == NULL || peer == NULL || out == NULL || key_len != KEY_SIZE || peer_len != KEY_SIZE || out_len != KEY_SIZE)
+    return BC_ERR_INVALID;
   return bc_host_x25519_shared(key, key_len, peer, peer_len, out, out_len);
 }
 
@@ -384,7 +400,8 @@ int bc_aead_seal(uint32_t kind, const uint8_t *key, size_t key_len, const uint8_
     if (kind == BC_AEAD_CHACHA20_POLY1305 || kind == BC_AEAD_XCHACHA20_POLY1305) return BC_ERR_UNAVAILABLE;
     return BC_ERR_INVALID;
   }
-  if (key_len != KEY_SIZE || nonce_len != NONCE_SIZE || ad_len > INT_MAX || in_len > INT_MAX - TAG_SIZE ||
+  if (key == NULL || nonce == NULL || out == NULL || (ad_len != 0 && ad == NULL) || (in_len != 0 && in == NULL) ||
+      key_len != KEY_SIZE || nonce_len != NONCE_SIZE || ad_len > INT_MAX || in_len > INT_MAX - TAG_SIZE ||
       out_len != in_len + TAG_SIZE) {
     return BC_ERR_INVALID;
   }
@@ -399,7 +416,8 @@ int bc_aead_open(uint32_t kind, const uint8_t *key, size_t key_len, const uint8_
     if (kind == BC_AEAD_CHACHA20_POLY1305 || kind == BC_AEAD_XCHACHA20_POLY1305) return BC_ERR_UNAVAILABLE;
     return BC_ERR_INVALID;
   }
-  if (key_len != KEY_SIZE || nonce_len != NONCE_SIZE || ad_len > INT_MAX || in_len > INT_MAX || in_len < TAG_SIZE ||
+  if (key == NULL || nonce == NULL || in == NULL || (ad_len != 0 && ad == NULL) || (out_len != 0 && out == NULL) ||
+      key_len != KEY_SIZE || nonce_len != NONCE_SIZE || ad_len > INT_MAX || in_len > INT_MAX || in_len < TAG_SIZE ||
       out_len != in_len - TAG_SIZE) {
     return BC_ERR_INVALID;
   }

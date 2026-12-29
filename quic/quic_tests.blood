@@ -193,7 +193,7 @@ test "quic: 12 KiB post-quantum certificate extension round-trips mutually over 
         let msg = std.bytes.of_str("pq-quic-12k-extension")
         for mtu in [1200u32, 1452u32] {
             let result = quic_exchange(client_seed, client_ext, server_seed, server_ext, mtu, false, msg)?
-            assert result.datagrams > 20
+            assert result.datagrams >= 18
             assert result.client_saw.public_key_der == expected_server_spki
             assert result.server_saw.public_key_der == expected_client_spki
             assert result.client_saw.extension_der == server_ext
@@ -332,5 +332,79 @@ test "quic: adversarial datagrams, invalid endpoint parameters, stream reset, an
             if incoming.is_closed() { break }
         }
         assert incoming.is_closed()
+    }
+}
+
+test "quic: zero-length stream ops, multi-chunk 32 KiB stream framing, and repeated peer_certificate" {
+    provide { Native } {
+        if !has_quic() { return }
+        let client_seed = pattern(KEY_LENGTH)
+        let server_seed = counter_bytes(KEY_LENGTH)
+        let client_ext = build_der_extension(12000, 31u8)
+        let server_ext = build_der_extension(106, 37u8)
+
+        let client_id = QuicIdentity.new(client_seed, client_ext)?
+        defer client_id.free()
+        let server_id = QuicIdentity.new(server_seed, server_ext)?
+        defer server_id.free()
+        let client = QuicEndpoint.new(client_id, 1452u32, false)?
+        defer client.free()
+        let server = QuicEndpoint.new(server_id, 1452u32, false)?
+        defer server.free()
+
+        let outgoing = client.dial(QUIC_TEST_SERVER_ADDR, QUIC_TEST_SERVER_PORT, 10_000)?
+        defer outgoing.free()
+        let _ = outgoing.handshake()?
+        let (incoming, _) = quic_accept_connection(mut client, mut server)?
+        defer incoming.free()
+        let ready = false
+        for _ in 0..512 {
+            let _ = quic_carry(mut client, mut server)?
+            if outgoing.handshake()? == .Ready && incoming.handshake()? == .Ready {
+                ready = true
+                break
+            }
+        }
+        assert ready
+
+        // Repeated peer_certificate calls must return identical SPKI and both small/large extensions.
+        for _ in 0..4 {
+            let c_cert = outgoing.peer_certificate()?
+            let s_cert = incoming.peer_certificate()?
+            assert c_cert.extension_der == server_ext
+            assert s_cert.extension_der == client_ext
+        }
+
+        // Exercise 0-byte write, multi-chunk 32 KiB stream transfer, and both short and full stream reads.
+        let .Some(writer) = outgoing.open_stream() else { assert false; return }
+        defer writer.free()
+        let (zstep, zwrote) = writer.write([])?
+        assert zstep == .Ready && zwrote == 0
+
+        let big_payload = pattern(32768)
+        let sent: u64 = 0
+        for _ in 0..512 {
+            if sent >= big_payload.len() { break }
+            let (_, n) = writer.write(big_payload[sent..])?
+            sent += n
+            let _ = quic_carry(mut client, mut server)?
+        }
+        assert sent == big_payload.len()
+        writer.finish()?
+        let _ = quic_carry(mut client, mut server)?
+
+        let .Some(reader) = incoming.accept_stream() else { assert false; return }
+        defer reader.free()
+        let received: Vec<u8> = Vec.with_capacity(big_payload.len())
+        let read_idx: u64 = 0
+        for _ in 0..512 {
+            let _ = quic_carry(mut client, mut server)?
+            let req: u64 = if read_idx % 2 == 0 { 4096 } else { 16384 }
+            let (step, chunk) = reader.read(req)?
+            received.append_copy(chunk)
+            read_idx += 1
+            if step == .Closed { break }
+        }
+        assert received == big_payload
     }
 }

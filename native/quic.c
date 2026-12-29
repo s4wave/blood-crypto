@@ -51,9 +51,6 @@ enum {
   WIRE_BUFFER = 1 << 20
 };
 
-/* libp2p certificate extension OID. */
-static const char EXTENSION_OID[] = "1.3.6.1.4.1.53594.1.1";
-
 /* ALPN list with single entry "bifrost". */
 static const unsigned char ALPN[] = {7, 'b', 'i', 'f', 'r', 'o', 's', 't'};
 
@@ -86,18 +83,16 @@ static int select_protocol(SSL *ssl, const unsigned char **out, unsigned char *o
 
 /* add_key_extension attaches value as the raw DER octets of EXTENSION_OID without stack scratch buffers. */
 static int add_key_extension(const struct bc_evp_api *o, X509 *cert, const uint8_t *value, size_t len) {
-  if (value == NULL || len == 0 || len > MAX_EXTENSION) return 0;
-  ASN1_OBJECT *oid = o->OBJ_txt2obj(EXTENSION_OID, 1);
-  ASN1_STRING *octet = oid == NULL ? NULL : o->ASN1_OCTET_STRING_new();
+  if (value == NULL || len == 0 || len > MAX_EXTENSION || o->quic_ext_oid == NULL) return 0;
+  ASN1_STRING *octet = o->ASN1_OCTET_STRING_new();
   X509_EXTENSION *extension = NULL;
-  int ok = oid != NULL && octet != NULL && o->ASN1_OCTET_STRING_set(octet, value, (int)len) == 1;
+  int ok = octet != NULL && o->ASN1_OCTET_STRING_set(octet, value, (int)len) == 1;
   if (ok) {
-    extension = o->X509_EXTENSION_create_by_OBJ(NULL, oid, 0, octet);
+    extension = o->X509_EXTENSION_create_by_OBJ(NULL, o->quic_ext_oid, 0, octet);
     ok = extension != NULL && o->X509_add_ext(cert, extension, -1) == 1;
   }
   o->X509_EXTENSION_free(extension);
   o->ASN1_OCTET_STRING_free(octet);
-  o->ASN1_OBJECT_free(oid);
   return ok;
 }
 
@@ -222,9 +217,7 @@ int bc_quic_drain(struct bc_quic *endpoint, uint8_t *address, size_t address_cap
     o->ERR_clear_error();
     return BC_WANT_INPUT;
   }
-  if (o->BIO_ADDR_rawaddress(endpoint->peer, NULL, address_len) != 1 || *address_len > address_cap ||
-      o->BIO_ADDR_rawaddress(endpoint->peer, address, address_len) != 1)
-    return BC_ERR_FAILED;
+  if (o->BIO_ADDR_rawaddress(endpoint->peer, address, address_len) != 1 || *address_len > address_cap) return BC_ERR_FAILED;
   *port = ntohs(o->BIO_ADDR_rawport(endpoint->peer));
   *out_len = message.data_len;
   return BC_OK;
@@ -234,9 +227,8 @@ int bc_quic_tick(struct bc_quic *endpoint) {
   const struct bc_evp_api *o = bc_openssl_quic();
   if (o == NULL) return BC_ERR_UNAVAILABLE;
   if (endpoint == NULL) return BC_ERR_INVALID;
-  o->ERR_clear_error();
   int ok = o->SSL_handle_events(endpoint->listener) == 1;
-  o->ERR_clear_error();
+  if (!ok) o->ERR_clear_error();
   return ok ? BC_OK : BC_ERR_FAILED;
 }
 
@@ -327,9 +319,8 @@ int bc_quic_certificate(SSL *connection, uint8_t *key, size_t key_cap, size_t *k
   if (connection == NULL || key == NULL || key_len == NULL || extension == NULL || extension_len == NULL) {
     return BC_ERR_INVALID;
   }
-  o->ERR_clear_error();
   X509 *cert = o->SSL_get0_peer_certificate(connection);
-  ASN1_OBJECT *oid = o->OBJ_txt2obj(EXTENSION_OID, 1);
+  const ASN1_OBJECT *oid = o->quic_ext_oid;
   int result = BC_ERR_REFUSED;
   if (cert != NULL && oid != NULL) {
     EVP_PKEY *pubkey = o->X509_get0_pubkey(cert);
@@ -351,8 +342,7 @@ int bc_quic_certificate(SSL *connection, uint8_t *key, size_t key_cap, size_t *k
       }
     }
   }
-  o->ASN1_OBJECT_free(oid);
-  o->ERR_clear_error();
+  if (result != BC_OK) o->ERR_clear_error();
   return result;
 }
 

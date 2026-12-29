@@ -295,7 +295,8 @@ static void load_openssl(void) {
   BC_QUIC_SSL_FUNCTIONS(QUIC_SSL)
 #undef QUIC_CRYPTO
 #undef QUIC_SSL
-  openssl_api.has_quic = 1;
+  openssl_api.quic_ext_oid = openssl_api.OBJ_txt2obj("1.3.6.1.4.1.53594.1.1", 1);
+  openssl_api.has_quic = openssl_api.quic_ext_oid != NULL;
 }
 
 static void load_all(void) {
@@ -358,9 +359,11 @@ const struct bc_evp_api *bc_evp_ssl_any(void) {
   return o != NULL && o->has_ssl ? o : NULL;
 }
 
+static void *(*const volatile bc_volatile_memset)(void *, int, size_t) = memset;
+
 void bc_volatile_zero(uint8_t *data, size_t len) {
-  volatile uint8_t *p = data;
-  while (len--) *p++ = 0;
+  if (len == 0 || data == NULL) return;
+  bc_volatile_memset(data, 0, len);
 }
 
 /* bc_available_backends returns a bitmask of loaded backends. */

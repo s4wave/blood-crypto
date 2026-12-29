@@ -16,6 +16,11 @@
 extern void *blood_alloc(size_t size, size_t align);
 extern void blood_free(void *ptr, size_t size);
 
+static inline void *bc_pq_alloc_uninit(size_t size, size_t align) {
+  if (size == 0) return NULL;
+  return blood_alloc(size, align);
+}
+
 static inline void *bc_pq_alloc(size_t size, size_t align) {
   if (size == 0) return NULL;
   void *p = blood_alloc(size, align);
@@ -30,6 +35,11 @@ static inline void bc_pq_free(void *ptr, size_t size) {
 }
 #else
 #include <stdlib.h>
+
+static inline void *bc_pq_alloc_uninit(size_t size, size_t align) {
+  (void)align;
+  return size == 0 ? NULL : malloc(size);
+}
 
 static inline void *bc_pq_alloc(size_t size, size_t align) {
   (void)align;

@@ -77,7 +77,7 @@ static int write_scalar_bn(const struct bc_evp_api *e, const BIGNUM *in, uint8_t
 }
 
 int bc_scalar_random(uint8_t *out, size_t out_len) {
-  if (out_len != FIELD_SIZE) return BC_ERR_INVALID;
+  if (out == NULL || out_len != FIELD_SIZE) return BC_ERR_INVALID;
   const struct bc_sodium_api *s = bc_sodium();
   if (s != NULL && s->has_ristretto) {
     do {
@@ -102,13 +102,14 @@ int bc_scalar_random(uint8_t *out, size_t out_len) {
 
 int bc_scalar_check(const uint8_t *in, size_t len) {
   if (bc_sodium() == NULL && bc_evp_any() == NULL) return BC_ERR_UNAVAILABLE;
-  if (len != FIELD_SIZE) return BC_ERR_REFUSED;
+  if (in == NULL || len != FIELD_SIZE) return BC_ERR_REFUSED;
   return is_reduced_scalar(in) ? BC_OK : BC_ERR_REFUSED;
 }
 
 int bc_shamir_split(const uint8_t *secret, size_t secret_len, uint32_t threshold, uint8_t *values, size_t values_len) {
   size_t count = values_len / FIELD_SIZE;
-  if (secret_len != FIELD_SIZE || values_len % FIELD_SIZE != 0 || count <= threshold) return BC_ERR_INVALID;
+  if (secret == NULL || values == NULL || secret_len != FIELD_SIZE || values_len % FIELD_SIZE != 0 || count <= threshold)
+    return BC_ERR_INVALID;
 
   /* Priority 1: libsodium constant-time ristretto255 scalar field. */
   const struct bc_sodium_api *s = bc_sodium();
@@ -173,7 +174,9 @@ int bc_shamir_split(const uint8_t *secret, size_t secret_len, uint32_t threshold
 int bc_shamir_recover(const uint8_t *ids, size_t ids_len, const uint8_t *values, size_t values_len, uint8_t *out,
                       size_t out_len) {
   size_t count = ids_len / FIELD_SIZE;
-  if (count == 0 || ids_len % FIELD_SIZE != 0 || values_len != ids_len || out_len != FIELD_SIZE) return BC_ERR_INVALID;
+  if (ids == NULL || values == NULL || out == NULL || count == 0 || ids_len % FIELD_SIZE != 0 || values_len != ids_len ||
+      out_len != FIELD_SIZE)
+    return BC_ERR_INVALID;
 
   /* Priority 1: libsodium constant-time ristretto255 scalar field. */
   const struct bc_sodium_api *s = bc_sodium();
@@ -295,6 +298,8 @@ int bc_ed25519_to_x25519_bn(const struct bc_evp_api *e, const uint8_t *key, size
   e->BN_CTX_end(ctx);
   e->BN_CTX_free(ctx);
   e->ERR_clear_error();
+  e->OPENSSL_cleanse(bytes, sizeof bytes);
+  if (!ok) e->OPENSSL_cleanse(out, out_len);
   return ok ? BC_OK : BC_ERR_REFUSED;
 }
 #else
