@@ -15,7 +15,7 @@
 #include <stdint.h>
 #include <string.h>
 
-#if defined(__x86_64__) && !defined(__wasm__) && (defined(__clang__) || defined(__GNUC__))
+#if defined(__x86_64__) && !defined(__wasm__) && !defined(_WIN32) && (defined(__clang__) || defined(__GNUC__))
 #define BC_MLDSA_X86_AVX2 1
 #include <immintrin.h>
 #else

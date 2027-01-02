@@ -12,7 +12,7 @@
 #include "../blake3/blake3_impl.h"
 #include "api.h"
 
-#if defined(__x86_64__) && !defined(__wasm__) && (defined(__clang__) || defined(__GNUC__))
+#if defined(__x86_64__) && !defined(__wasm__) && !defined(_WIN32) && (defined(__clang__) || defined(__GNUC__))
 #define BC_BLAKE3_X86_SIMD 1
 #include <immintrin.h>
 #else

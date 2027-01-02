@@ -9,7 +9,12 @@
 #include "api.h"
 
 #ifdef _WIN32
-#include <windows.h>
+typedef union {
+  void *ptr;
+} bc_init_once;
+typedef int(__stdcall *bc_init_once_fn)(bc_init_once *, void *, void **);
+__declspec(dllimport) int __stdcall InitOnceExecuteOnce(bc_init_once *once, bc_init_once_fn fn, void *param,
+                                                        void **ctx);
 #else
 #include <pthread.h>
 #endif
@@ -130,8 +135,8 @@ static long wire_ctrl(BIO *bio, int command, long number, void *pointer) {
 
 static BIO_METHOD *dtls_bio_method;
 #ifdef _WIN32
-static INIT_ONCE dtls_bio_once = INIT_ONCE_STATIC_INIT;
-static BOOL CALLBACK init_dtls_bio_win32(PINIT_ONCE once, PVOID param, PVOID *ctx) {
+static bc_init_once dtls_bio_once = {0};
+static int __stdcall init_dtls_bio_win32(bc_init_once *once, void *param, void **ctx) {
   (void)once, (void)param, (void)ctx;
   const struct bc_evp_api *o = bc_openssl_dtls();
   if (o != NULL) {
@@ -143,10 +148,10 @@ static BOOL CALLBACK init_dtls_bio_win32(PINIT_ONCE once, PVOID param, PVOID *ct
       o->BIO_meth_free(m);
     }
   }
-  return TRUE;
+  return 1;
 }
 static BIO_METHOD *get_dtls_bio_method(void) {
-  InitOnceExecuteOnce(&dtls_bio_once, init_dtls_bio_win32, NULL, NULL);
+  (void)InitOnceExecuteOnce(&dtls_bio_once, init_dtls_bio_win32, NULL, NULL);
   return dtls_bio_method;
 }
 #else

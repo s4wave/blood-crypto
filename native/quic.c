@@ -6,7 +6,11 @@
 #include "api.h"
 
 #ifdef _WIN32
-#include <winsock2.h>
+#define AF_INET 2
+#define AF_INET6 23
+static uint16_t bc_bswap16(uint16_t value) { return (uint16_t)((value << 8) | (value >> 8)); }
+#define htons(x) bc_bswap16(x)
+#define ntohs(x) bc_bswap16(x)
 #else
 #include <arpa/inet.h>
 #include <sys/socket.h>

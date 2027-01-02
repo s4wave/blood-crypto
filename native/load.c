@@ -13,11 +13,19 @@
 #include <string.h>
 
 #ifdef _WIN32
-#include <windows.h>
-static void *lib_open(const char *name) { return (void *)LoadLibraryA(name); }
-static void *lib_sym(void *lib, const char *name) { return (void *)GetProcAddress((HMODULE)lib, name); }
+typedef union {
+  void *ptr;
+} bc_init_once;
+typedef int(__stdcall *bc_init_once_fn)(bc_init_once *, void *, void **);
+__declspec(dllimport) void *__stdcall LoadLibraryA(const char *name);
+__declspec(dllimport) void *__stdcall GetProcAddress(void *module, const char *name);
+__declspec(dllimport) int __stdcall FreeLibrary(void *module);
+__declspec(dllimport) int __stdcall InitOnceExecuteOnce(bc_init_once *once, bc_init_once_fn fn, void *param,
+                                                        void **ctx);
+static void *lib_open(const char *name) { return LoadLibraryA(name); }
+static void *lib_sym(void *lib, const char *name) { return GetProcAddress(lib, name); }
 static void lib_close(void *lib) {
-  if (lib != NULL) FreeLibrary((HMODULE)lib);
+  if (lib != NULL) (void)FreeLibrary(lib);
 }
 #else
 #include <dlfcn.h>
@@ -115,7 +123,7 @@ const struct bc_evp_api *bc_evp_any_cached;
 const struct bc_evp_api *bc_evp_ssl_any_cached;
 
 #ifdef _WIN32
-static INIT_ONCE init_once = INIT_ONCE_STATIC_INIT;
+static bc_init_once init_once = {0};
 #else
 static pthread_once_t init_once = PTHREAD_ONCE_INIT;
 #endif
@@ -374,12 +382,12 @@ static void load_all(void) {
 }
 
 #ifdef _WIN32
-static BOOL CALLBACK init_win32(PINIT_ONCE once, PVOID param, PVOID *ctx) {
+static int __stdcall init_win32(bc_init_once *once, void *param, void **ctx) {
   (void)once, (void)param, (void)ctx;
   load_all();
-  return TRUE;
+  return 1;
 }
-void bc_load_slow(void) { InitOnceExecuteOnce(&init_once, init_win32, NULL, NULL); }
+void bc_load_slow(void) { (void)InitOnceExecuteOnce(&init_once, init_win32, NULL, NULL); }
 #else
 void bc_load_slow(void) { (void)pthread_once(&init_once, load_all); }
 #endif
