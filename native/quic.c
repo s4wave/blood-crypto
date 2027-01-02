@@ -5,7 +5,14 @@
 #include "api.h"
 
 #ifdef _WIN32
-#include <winsock2.h>
+#ifndef AF_INET
+#define AF_INET 2
+#endif
+#ifndef AF_INET6
+#define AF_INET6 23
+#endif
+static uint16_t htons(uint16_t v) { return (uint16_t)((v << 8) | (v >> 8)); }
+static uint16_t ntohs(uint16_t v) { return (uint16_t)((v << 8) | (v >> 8)); }
 #else
 #include <arpa/inet.h>
 #include <sys/socket.h>

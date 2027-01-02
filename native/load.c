@@ -12,11 +12,16 @@
 #include <string.h>
 
 #ifdef _WIN32
-#include <windows.h>
-static void *lib_open(const char *name) { return (void *)LoadLibraryA(name); }
-static void *lib_sym(void *lib, const char *name) { return (void *)GetProcAddress((HMODULE)lib, name); }
+typedef struct { void *ptr; } bc_init_once;
+typedef int (*bc_init_fn)(bc_init_once *, void *, void **);
+__declspec(dllimport) void *LoadLibraryA(const char *);
+__declspec(dllimport) void *GetProcAddress(void *, const char *);
+__declspec(dllimport) int FreeLibrary(void *);
+__declspec(dllimport) int InitOnceExecuteOnce(bc_init_once *, bc_init_fn, void *, void **);
+static void *lib_open(const char *name) { return LoadLibraryA(name); }
+static void *lib_sym(void *lib, const char *name) { return GetProcAddress(lib, name); }
 static void lib_close(void *lib) {
-  if (lib != NULL) FreeLibrary((HMODULE)lib);
+  if (lib != NULL) (void)FreeLibrary(lib);
 }
 #else
 #include <dlfcn.h>
@@ -96,7 +101,7 @@ static struct bc_evp_api openssl_api;
 static int openssl_ready;
 
 #ifdef _WIN32
-static INIT_ONCE init_once = INIT_ONCE_STATIC_INIT;
+static bc_init_once init_once = {0};
 #else
 static pthread_once_t init_once = PTHREAD_ONCE_INIT;
 #endif
@@ -285,10 +290,10 @@ static void load_all(void) {
 }
 
 #ifdef _WIN32
-static BOOL CALLBACK init_win32(PINIT_ONCE once, PVOID param, PVOID *ctx) {
+static int init_win32(bc_init_once *once, void *param, void **ctx) {
   (void)once, (void)param, (void)ctx;
   load_all();
-  return TRUE;
+  return 1;
 }
 static void ensure_loaded(void) { InitOnceExecuteOnce(&init_once, init_win32, NULL, NULL); }
 #else
